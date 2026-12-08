@@ -1,0 +1,13 @@
+# Android & Gradle local paths (must NOT override Linux $ANDROID_HOME in CI!)
+local.properties
+.gradle/
+.kotlin/
+build/
+app/build/
+.idea/
+*.iml
+
+# Rust build artifacts & generated JNI binaries (built fresh by cargo-ndk)
+rust-core/target/
+rust-core/Cargo.lock
+app/src/main/jniLibs/

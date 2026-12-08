@@ -1,0 +1,24 @@
+[package]
+name = "mypublicwifi_core"
+version = "0.1.0"
+edition = "2021"
+description = "Pure-Rust Non-Root Mobile Wi-Fi Sharing & Packet Engine (TCP + Full-Cone UDP + Voucher-Aware DNS)"
+
+[lib]
+name = "mypublicwifi_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tokio = { version = "1.40", features = ["rt-multi-thread", "net", "io-util", "time", "sync", "macros"] }
+socket2 = { version = "0.5", features = ["all"] }
+smoltcp = { version = "=0.12.0", default-features = false, features = ["std", "medium-ip", "proto-ipv4", "socket-tcp"] }
+jni = "0.21"
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
