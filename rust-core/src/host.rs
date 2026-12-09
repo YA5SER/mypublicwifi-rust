@@ -695,10 +695,11 @@ async fn handle_standard_proxy_client(
                         .await;
                     return Ok(());
                 }
-                tokio::net::lookup_host((host.as_str(), port))
+                let resolved = tokio::net::lookup_host((host, port))
                     .await?
                     .find(|a| a.is_ipv4())
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "DNS lookup failed"))?
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "DNS lookup failed"))?;
+                resolved
             }
             _ => return Ok(()),
         };
