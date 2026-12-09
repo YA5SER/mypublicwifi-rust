@@ -35,12 +35,12 @@ jobs:
       - name: Compile Rust Core for Android (arm64-v8a & armeabi-v7a, API 24+)
         working-directory: rust-core
         run: |
-          export ANDROID_NDK_HOME=$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | tail -n 1)
+          export ANDROID_NDK_HOME="${ANDROID_NDK_ROOT:-$(ls -d "$ANDROID_HOME/ndk/"* | sort -V | head -n 1)}"
           echo "Using ANDROID_NDK_HOME=$ANDROID_NDK_HOME"
           cargo ndk \
             -t arm64-v8a \
             -t armeabi-v7a \
-            -p 24 \
+            --platform 24 \
             -o ../app/src/main/jniLibs \
             build --release
           ls -lh ../app/src/main/jniLibs/arm64-v8a/libmypublicwifi_core.so
