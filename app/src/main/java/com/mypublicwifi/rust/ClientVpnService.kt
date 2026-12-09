@@ -134,7 +134,7 @@ class ClientVpnService : VpnService() {
         val notif = builder
             .setContentTitle("MyPublicWiFi Rust — متصل بالمضيف")
             .setContentText("نفق TCP + UDP شغال عبر $hostIp (تصفح ومكالمات)")
-            .setSmallIcon(android.R.drawable.stat_sys_vpn_ic)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()

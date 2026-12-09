@@ -120,7 +120,7 @@ class HostForegroundService : Service() {
         val notif = builder
             .setContentTitle("MyPublicWiFi Rust — وضع المضيف نشط")
             .setContentText("محرك Rust يمرر حزم TCP ومكالمات UDP و DNS")
-            .setSmallIcon(android.R.drawable.stat_sys_wifi)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
             .setContentIntent(pi)
             .setOngoing(true)
             .build()
