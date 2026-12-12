@@ -132,6 +132,16 @@ pub async fn write_udp_frame_over_tcp<W: AsyncWrite + Unpin>(
     writer.write_all(&raw).await
 }
 
+/// Write a `UDP_FRAME_PING` keepalive over a `CMD_UDP_OVER_TCP` stream
+pub async fn write_udp_ping_over_tcp<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    nonce: u16,
+) -> io::Result<()> {
+    let raw = UdpTunnelFrame::encode_ping(nonce);
+    writer.write_all(&raw).await?;
+    writer.flush().await
+}
+
 /// Read one framed UDP datagram from a `CMD_UDP_OVER_TCP` stream
 pub async fn read_udp_frame_over_tcp<R: AsyncRead + Unpin>(
     reader: &mut R,

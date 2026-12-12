@@ -37,6 +37,9 @@ data class WifiDirectState(
 data class AppState(
     val nativeLoaded: Boolean = false,
     val nativeLoadError: String? = null,
+    val batteryExempt: Boolean = true,
+    val hostPaused: Boolean = false,
+    val clientPaused: Boolean = false,
     val rustStats: RustStats = RustStats(),
     val wifiDirect: WifiDirectState = WifiDirectState(),
     val upstreamIp: String = "",
@@ -88,8 +91,17 @@ object RustBridge {
     ): Boolean {
         if (!_state.value.nativeLoaded) return false
         val ok = nativeStartHost(tcpPort, udpPort, proxyPort, upstreamNetHandle, dnsCsv)
+        _state.update { it.copy(hostPaused = false) }
         refreshStatsFromRust()
         return ok
+    }
+
+    fun updateUpstreamNetwork(upstreamNetHandle: Long, dnsCsv: String) {
+        if (!_state.value.nativeLoaded) return
+        try {
+            nativeUpdateUpstreamNetwork(upstreamNetHandle, dnsCsv)
+        } catch (_: Throwable) {
+        }
     }
 
     fun stopHost() {
@@ -108,8 +120,17 @@ object RustBridge {
     ): Boolean {
         if (!_state.value.nativeLoaded) return false
         val ok = nativeStartClient(tunFd, hostIp, tcpPort, udpPort, wifiNetHandle, vpnService)
+        _state.update { it.copy(clientPaused = false) }
         refreshStatsFromRust()
         return ok
+    }
+
+    fun updateClientNetwork(wifiNetHandle: Long, hostIp: String) {
+        if (!_state.value.nativeLoaded) return
+        try {
+            nativeUpdateClientNetwork(wifiNetHandle, hostIp)
+        } catch (_: Throwable) {
+        }
     }
 
     fun stopClient() {
@@ -172,6 +193,12 @@ object RustBridge {
     ): Boolean
 
     @JvmStatic
+    private external fun nativeUpdateUpstreamNetwork(
+        upstreamNetHandle: Long,
+        dnsCsv: String
+    )
+
+    @JvmStatic
     private external fun nativeStopHost()
 
     @JvmStatic
@@ -183,6 +210,12 @@ object RustBridge {
         wifiNetHandle: Long,
         vpnService: VpnService
     ): Boolean
+
+    @JvmStatic
+    private external fun nativeUpdateClientNetwork(
+        wifiNetHandle: Long,
+        hostIp: String
+    )
 
     @JvmStatic
     private external fun nativeStopClient()

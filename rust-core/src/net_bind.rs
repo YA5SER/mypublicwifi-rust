@@ -1,7 +1,9 @@
-use socket2::{Domain, Protocol, Socket, Type};
+use socket2::{Domain, Protocol, Socket, TcpKeepalive, Type};
 use std::io;
 use std::net::{SocketAddr, TcpStream as StdTcpStream, UdpSocket as StdUdpSocket};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::net::{TcpStream, UdpSocket};
 
 /// Callback used on Android to:
@@ -56,7 +58,7 @@ pub async fn connect_protected_tcp(
     target: SocketAddr,
     net_handle: u64,
     protector: Option<&Arc<dyn SocketProtector>>,
-    timeout: std::time::Duration,
+    timeout: Duration,
 ) -> io::Result<TcpStream> {
     let domain = match target {
         SocketAddr::V4(_) => Domain::IPV4,
@@ -64,7 +66,12 @@ pub async fn connect_protected_tcp(
     };
     let sock = Socket::new(domain, Type::STREAM, Some(Protocol::TCP))?;
     let _ = sock.set_nodelay(true);
-    let _ = sock.set_keepalive(true);
+    let _ = sock.set_recv_buffer_size(256 * 1024);
+    let _ = sock.set_send_buffer_size(256 * 1024);
+    let ka = TcpKeepalive::new()
+        .with_time(Duration::from_secs(20))
+        .with_interval(Duration::from_secs(10));
+    let _ = sock.set_tcp_keepalive(&ka);
 
     let fd = extract_raw_fd(&sock);
     if let Some(p) = protector {
@@ -89,6 +96,30 @@ pub async fn connect_protected_tcp(
     Ok(stream)
 }
 
+/// Connect using a live `AtomicU64` network handle with fast retry on transient Wi-Fi stalls.
+pub async fn connect_protected_tcp_with_retry(
+    target: SocketAddr,
+    net_handle: &AtomicU64,
+    protector: Option<&Arc<dyn SocketProtector>>,
+    per_attempt_timeout: Duration,
+    retries: usize,
+) -> io::Result<TcpStream> {
+    let mut last_err = None;
+    for attempt in 0..=retries {
+        let handle = net_handle.load(Ordering::Relaxed);
+        match connect_protected_tcp(target, handle, protector, per_attempt_timeout).await {
+            Ok(s) => return Ok(s),
+            Err(e) => {
+                last_err = Some(e);
+                if attempt < retries {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| io::Error::new(io::ErrorKind::Other, "TCP connect failed")))
+}
+
 /// Create an async `tokio::net::UdpSocket` bound to `bind_addr` whose underlying OS socket
 /// was protected & bound to `net_handle`.
 pub fn bind_protected_udp(
@@ -102,8 +133,8 @@ pub fn bind_protected_udp(
     };
     let sock = Socket::new(domain, Type::DGRAM, Some(Protocol::UDP))?;
     let _ = sock.set_reuse_address(true);
-    let _ = sock.set_recv_buffer_size(512 * 1024);
-    let _ = sock.set_send_buffer_size(512 * 1024);
+    let _ = sock.set_recv_buffer_size(1024 * 1024);
+    let _ = sock.set_send_buffer_size(1024 * 1024);
 
     let fd = extract_raw_fd(&sock);
     if let Some(p) = protector {

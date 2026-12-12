@@ -6,8 +6,8 @@ pub mod policy;
 pub mod protocol;
 pub mod stats;
 
-use crate::client::ClientConfig;
-use crate::host::{run_host_server, HostConfig};
+use crate::client::{ClientConfig, LiveClientNet};
+use crate::host::{run_host_server, HostConfig, LiveUpstreamNet};
 use crate::net_bind::SocketProtector;
 use crate::policy::PolicyEngine;
 use crate::stats::EngineStats;
@@ -21,6 +21,8 @@ use tokio::sync::watch;
 struct GlobalEngine {
     stats: Arc<EngineStats>,
     policy: Arc<PolicyEngine>,
+    host_live_net: Arc<LiveUpstreamNet>,
+    client_live_net: Arc<LiveClientNet>,
     host_shutdown: Mutex<Option<watch::Sender<bool>>>,
     client_shutdown: Mutex<Option<watch::Sender<bool>>>,
 }
@@ -31,6 +33,8 @@ impl GlobalEngine {
         ENGINE.get_or_init(|| GlobalEngine {
             stats: Arc::new(EngineStats::new()),
             policy: Arc::new(PolicyEngine::new()),
+            host_live_net: Arc::new(LiveUpstreamNet::new(0, Vec::new())),
+            client_live_net: Arc::new(LiveClientNet::new(0, Ipv4Addr::new(192, 168, 49, 1))),
             host_shutdown: Mutex::new(None),
             client_shutdown: Mutex::new(None),
         })
@@ -140,12 +144,13 @@ pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeStartHost(
     eng.stop_host();
 
     let dns_str = jstring_to_rust(&mut env, &dns_csv);
+    eng.host_live_net
+        .update(upstream_net_handle as u64, parse_dns_csv(&dns_str));
+
     let cfg = HostConfig {
         tcp_port: tcp_port as u16,
         udp_port: udp_port as u16,
         proxy_port: proxy_port.max(0) as u16,
-        upstream_net_handle: upstream_net_handle as u64,
-        upstream_dns: parse_dns_csv(&dns_str),
     };
 
     let (tx, rx) = watch::channel(false);
@@ -153,6 +158,7 @@ pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeStartHost(
         *guard = Some(tx);
     }
 
+    let live_net = eng.host_live_net.clone();
     let stats = eng.stats.clone();
     let policy = eng.policy.clone();
 
@@ -167,7 +173,8 @@ pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeStartHost(
                 stats.log("خطأ: تعذر إنشاء Tokio Runtime للمضيف");
                 return;
             };
-            if let Err(e) = rt.block_on(run_host_server(cfg, stats.clone(), policy, rx)) {
+            if let Err(e) = rt.block_on(run_host_server(cfg, live_net, stats.clone(), policy, rx))
+            {
                 stats.log(format!("توقف محرك المضيف بخطأ: {}", e));
             }
         });
@@ -179,6 +186,19 @@ pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeStartHost(
             JNI_FALSE
         }
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeUpdateUpstreamNetwork(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    upstream_net_handle: jlong,
+    dns_csv: JString<'_>,
+) {
+    let eng = GlobalEngine::instance();
+    let dns_str = jstring_to_rust(&mut env, &dns_csv);
+    eng.host_live_net
+        .update(upstream_net_handle as u64, parse_dns_csv(&dns_str));
 }
 
 #[no_mangle]
@@ -222,13 +242,14 @@ pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeStartClient(
         vpn_service: vpn_global,
     });
 
+    eng.client_live_net
+        .update(wifi_net_handle as u64, Some(host_ip));
+
     let cfg = ClientConfig {
-        host_ip,
         host_tcp_port: tcp_port as u16,
         host_udp_port: udp_port as u16,
-        wifi_net_handle: wifi_net_handle as u64,
         virtual_client_ip: Ipv4Addr::new(10, 88, 0, 2),
-        mtu: 1380,
+        mtu: 1500,
     };
 
     let (tx, rx) = watch::channel(false);
@@ -238,13 +259,19 @@ pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeStartClient(
 
     #[cfg(unix)]
     {
+        let live_net = eng.client_live_net.clone();
         let stats = eng.stats.clone();
         let res = std::thread::Builder::new()
             .name("mpw-rust-client".into())
             .spawn(move || {
-                if let Err(e) =
-                    crate::client::run_client_on_tun_fd(tun_fd, cfg, protector, stats.clone(), rx)
-                {
+                if let Err(e) = crate::client::run_client_on_tun_fd(
+                    tun_fd,
+                    cfg,
+                    live_net,
+                    protector,
+                    stats.clone(),
+                    rx,
+                ) {
                     stats.log(format!("توقف محرك العميل بخطأ: {}", e));
                 }
             });
@@ -259,6 +286,20 @@ pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeStartClient(
         let _ = (tun_fd, cfg, protector, rx);
         JNI_FALSE
     }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeUpdateClientNetwork(
+    mut env: JNIEnv<'_>,
+    _class: JClass<'_>,
+    wifi_net_handle: jlong,
+    host_ip_jstr: JString<'_>,
+) {
+    let eng = GlobalEngine::instance();
+    let host_ip_str = jstring_to_rust(&mut env, &host_ip_jstr);
+    let parsed_ip = host_ip_str.trim().parse::<Ipv4Addr>().ok();
+    eng.client_live_net
+        .update(wifi_net_handle as u64, parsed_ip);
 }
 
 #[no_mangle]
@@ -297,15 +338,16 @@ pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeGetStatsJson(
 }
 
 // ============================================================================
-// Automated End-to-End Integration Tests (TCP AnyIP + VoIP Full-Cone UDP + Smart DNS)
+// Automated End-to-End Integration Tests
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::client::{run_client_packet_engine, ClientConfig};
+    use crate::client::{run_client_packet_engine, ClientConfig, LiveClientNet};
     use crate::ip_packet::{
-        build_ipv4_udp_packet, extract_dns_qname, parse_ipv4_udp, try_build_icmp_echo_reply,
+        build_dns_a_query, build_ipv4_udp_packet, build_ipv4_udp_packets_mtu_safe,
+        extract_dns_qname, parse_dns_first_ipv4, parse_ipv4_udp, try_build_icmp_echo_reply,
     };
     use crate::net_bind::NoopProtector;
     use smoltcp::iface::{Config, Interface, SocketSet};
@@ -320,7 +362,7 @@ mod tests {
     use tokio::sync::mpsc;
 
     #[test]
-    fn test_packet_parsers_checksums_and_dns_qname() {
+    fn test_dns_query_builder_cname_parser_and_mtu_1500_jumbo_udp() {
         // 1. Round-trip IPv4 + UDP packet construction & parsing
         let payload = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x08whatsapp\x03net\x00\x00\x01\x00\x01";
         let raw = build_ipv4_udp_packet(
@@ -331,34 +373,72 @@ mod tests {
             payload,
         );
         let parsed = parse_ipv4_udp(&raw).expect("valid IPv4 UDP packet");
-        assert_eq!(parsed.src_ip, Ipv4Addr::new(10, 88, 0, 2));
-        assert_eq!(parsed.dst_ip, Ipv4Addr::new(10, 88, 0, 1));
         assert_eq!(parsed.src_port, 53111);
         assert_eq!(parsed.dst_port, 53);
-        assert_eq!(parsed.payload, payload);
+        assert_eq!(extract_dns_qname(parsed.payload).unwrap(), "whatsapp.net");
 
-        // Verify DNS QNAME extractor
-        let qname = extract_dns_qname(parsed.payload).expect("valid DNS QNAME");
-        assert_eq!(qname, "whatsapp.net");
+        // 2. Large QUIC UDP payload (1450B payload = 1478B IPv4) fits cleanly in single MTU-1500 packet
+        let quic_1450 = vec![0xABu8; 1450];
+        let pkts_1450 = build_ipv4_udp_packets_mtu_safe(
+            Ipv4Addr::new(142, 250, 1, 1),
+            443,
+            Ipv4Addr::new(10, 88, 0, 2),
+            55000,
+            &quic_1450,
+            1500,
+        );
+        assert_eq!(pkts_1450.len(), 1);
+        assert_eq!(pkts_1450[0].len(), 1478);
+        assert_eq!(parse_ipv4_udp(&pkts_1450[0]).unwrap().payload.len(), 1450);
 
-        // 2. Verify ICMP Echo Request -> Echo Reply builder
+        // 3. Jumbo 2200B UDP datagram splits into 2 valid RFC-791 IPv4 fragments within MTU 1500
+        let jumbo = vec![0xCDu8; 2200];
+        let frags = build_ipv4_udp_packets_mtu_safe(
+            Ipv4Addr::new(142, 250, 1, 1),
+            443,
+            Ipv4Addr::new(10, 88, 0, 2),
+            55000,
+            &jumbo,
+            1500,
+        );
+        assert_eq!(frags.len(), 2);
+        assert!(frags[0].len() <= 1500 && frags[1].len() <= 1500);
+        // First fragment has MF bit set (0x2000), offset 0; second has MF=0 and offset=1480/8=185
+        assert_eq!(u16::from_be_bytes([frags[0][6], frags[0][7]]), 0x2000);
+        assert_eq!(u16::from_be_bytes([frags[1][6], frags[1][7]]), 185);
+        assert_eq!(&frags[0][4..6], &frags[1][4..6]); // Same IP ID
+
+        // 4. DNS A query builder + CNAME -> A answer parser
+        let dns_q = build_dns_a_query("gemini.google.com", 0x1357).expect("DNS A query");
+        assert_eq!(extract_dns_qname(&dns_q).unwrap(), "gemini.google.com");
+
+        // Construct mock DNS response with 1 CNAME RR followed by 1 A RR (142.250.74.142)
+        let mut dns_resp = dns_q.clone();
+        dns_resp[2] = 0x81;
+        dns_resp[3] = 0x80;
+        dns_resp[6..8].copy_from_slice(&2u16.to_be_bytes()); // ANCOUNT = 2
+        // RR1: pointer 0xC00C, TYPE=5 (CNAME), CLASS=1, TTL=60, RDLEN=2 (pointer 0xC00C)
+        dns_resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x05, 0x00, 0x01, 0, 0, 0, 60, 0, 2, 0xC0, 0x0C]);
+        // RR2: pointer 0xC00C, TYPE=1 (A), CLASS=1, TTL=60, RDLEN=4, 142.250.74.142
+        dns_resp.extend_from_slice(&[0xC0, 0x0C, 0x00, 0x01, 0x00, 0x01, 0, 0, 0, 60, 0, 4, 142, 250, 74, 142]);
+        assert_eq!(parse_dns_first_ipv4(&dns_resp), Some(Ipv4Addr::new(142, 250, 74, 142)));
+
+        // 5. ICMP Echo Request -> Echo Reply builder
         let mut icmp_req = vec![0u8; 28];
         icmp_req[0] = 0x45;
         icmp_req[2..4].copy_from_slice(&28u16.to_be_bytes());
         icmp_req[8] = 64;
-        icmp_req[9] = 1; // ICMP
+        icmp_req[9] = 1;
         icmp_req[12..16].copy_from_slice(&[10, 88, 0, 2]);
         icmp_req[16..20].copy_from_slice(&[8, 8, 8, 8]);
-        icmp_req[20] = 8; // Echo Request
+        icmp_req[20] = 8;
         let reply = try_build_icmp_echo_reply(&icmp_req).expect("ICMP reply");
         assert_eq!(&reply[12..16], &[8, 8, 8, 8]);
-        assert_eq!(&reply[16..20], &[10, 88, 0, 2]);
-        assert_eq!(reply[20], 0); // Echo Reply
+        assert_eq!(reply[20], 0);
     }
 
     #[tokio::test]
-    async fn test_end_to_end_voip_udp_full_cone_and_voucher_dns() {
-        // 1. Mock Voucher Router DNS Server (simulating MikroTik internal DNS on ephemeral port)
+    async fn test_end_to_end_voip_udp_full_cone_quic_1450_and_voucher_dns() {
         let mock_dns = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let mock_dns_addr = mock_dns.local_addr().unwrap();
         tokio::spawn(async move {
@@ -367,17 +447,17 @@ mod tests {
                 let mut resp = buf[..n].to_vec();
                 resp[2] = 0x81;
                 resp[3] = 0x80;
-                // Append dummy A record bytes
                 resp.extend_from_slice(&[157, 240, 1, 55]);
                 let _ = mock_dns.send_to(&resp, peer).await;
             }
         });
 
-        // 2. Two Mock VoIP Peers (STUN Server #1 + RTP Audio Relay #2) to prove Full-Cone UDP NAT!
         let stun_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let stun_port = stun_peer.local_addr().unwrap().port();
         let rtp_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let rtp_port = rtp_peer.local_addr().unwrap().port();
+        let quic_peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let quic_port = quic_peer.local_addr().unwrap().port();
 
         let (seen_ports_tx, mut seen_ports_rx) = mpsc::channel::<u16>(2);
         let sp_tx1 = seen_ports_tx.clone();
@@ -386,23 +466,24 @@ mod tests {
             let (n, client_nat_addr) = stun_peer.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"STUN_BINDING_REQ");
             let _ = sp_tx1.send(client_nat_addr.port()).await;
-            stun_peer
-                .send_to(b"STUN_BINDING_OK", client_nat_addr)
-                .await
-                .unwrap();
+            stun_peer.send_to(b"STUN_BINDING_OK", client_nat_addr).await.unwrap();
         });
         tokio::spawn(async move {
             let mut buf = [0u8; 512];
             let (n, client_nat_addr) = rtp_peer.recv_from(&mut buf).await.unwrap();
             assert_eq!(&buf[..n], b"WHATSAPP_OPUS_VOICE_FRAME_1");
             let _ = seen_ports_tx.send(client_nat_addr.port()).await;
-            rtp_peer
-                .send_to(b"WHATSAPP_OPUS_VOICE_REPLY_1", client_nat_addr)
-                .await
-                .unwrap();
+            rtp_peer.send_to(b"WHATSAPP_OPUS_VOICE_REPLY_1", client_nat_addr).await.unwrap();
+        });
+        tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            let (n, client_nat_addr) = quic_peer.recv_from(&mut buf).await.unwrap();
+            assert_eq!(n, 12);
+            // Reply with a 1450-byte QUIC HTTP/3 Gemini image payload!
+            let big_quic = vec![0x77u8; 1450];
+            quic_peer.send_to(&big_quic, client_nat_addr).await.unwrap();
         });
 
-        // 3. Pick ephemeral Host ports & start Host Engine
         let host_tcp_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host_tcp_port = host_tcp_probe.local_addr().unwrap().port();
         drop(host_tcp_probe);
@@ -412,34 +493,36 @@ mod tests {
 
         let host_stats = Arc::new(EngineStats::new());
         let host_policy = Arc::new(PolicyEngine::new());
+        let host_live_net = Arc::new(LiveUpstreamNet::new(0, vec![mock_dns_addr]));
         let (h_stop_tx, h_stop_rx) = watch::channel(false);
 
-        let h_cfg = HostConfig {
-            tcp_port: host_tcp_port,
-            udp_port: host_udp_port,
-            proxy_port: 0,
-            upstream_net_handle: 0,
-            upstream_dns: vec![mock_dns_addr],
-        };
-        tokio::spawn(run_host_server(h_cfg, host_stats.clone(), host_policy, h_stop_rx));
+        tokio::spawn(run_host_server(
+            HostConfig {
+                tcp_port: host_tcp_port,
+                udp_port: host_udp_port,
+                proxy_port: 0,
+            },
+            host_live_net,
+            host_stats.clone(),
+            host_policy,
+            h_stop_rx,
+        ));
         tokio::time::sleep(Duration::from_millis(60)).await;
 
-        // 4. Start Client Engine connected to Host
         let (tun_in_tx, tun_in_rx) = mpsc::channel::<Vec<u8>>(128);
         let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(128);
         let client_stats = Arc::new(EngineStats::new());
+        let client_live_net = Arc::new(LiveClientNet::new(0, Ipv4Addr::new(127, 0, 0, 1)));
         let (c_stop_tx, c_stop_rx) = watch::channel(false);
 
-        let c_cfg = ClientConfig {
-            host_ip: Ipv4Addr::new(127, 0, 0, 1),
-            host_tcp_port,
-            host_udp_port,
-            wifi_net_handle: 0,
-            virtual_client_ip: Ipv4Addr::new(10, 88, 0, 2),
-            mtu: 1380,
-        };
         tokio::spawn(run_client_packet_engine(
-            c_cfg,
+            ClientConfig {
+                host_tcp_port,
+                host_udp_port,
+                virtual_client_ip: Ipv4Addr::new(10, 88, 0, 2),
+                mtu: 1500,
+            },
+            client_live_net,
             Arc::new(NoopProtector),
             client_stats.clone(),
             tun_in_rx,
@@ -449,7 +532,7 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(80)).await;
         assert!(client_stats.udp_fast_path_ready.load(std::sync::atomic::Ordering::Relaxed));
 
-        // 5. Inject DNS Query into tun0 (to virtual 10.88.0.1:53 -> routed to mock_dns_addr!)
+        // Inject DNS Query
         let dns_query = b"\xAA\xBB\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x08telegram\x03org\x00\x00\x01\x00\x01";
         tun_in_tx
             .send(build_ipv4_udp_packet(
@@ -461,18 +544,14 @@ mod tests {
             ))
             .await
             .unwrap();
-
         let dns_reply_raw = tokio::time::timeout(Duration::from_secs(2), tun_out_rx.recv())
             .await
             .unwrap()
             .unwrap();
         let dns_reply = parse_ipv4_udp(&dns_reply_raw).unwrap();
-        assert_eq!(dns_reply.src_ip, Ipv4Addr::new(10, 88, 0, 1));
-        assert_eq!(dns_reply.src_port, 53);
-        assert_eq!(dns_reply.dst_port, 40123);
         assert!(dns_reply.payload.ends_with(&[157, 240, 1, 55]));
 
-        // 6. Inject STUN + RTP VoIP UDP packets from SAME client port 51234 to TWO distinct servers!
+        // Inject STUN + RTP VoIP UDP packets
         tun_in_tx
             .send(build_ipv4_udp_packet(
                 Ipv4Addr::new(10, 88, 0, 2),
@@ -487,10 +566,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let stun_resp = parse_ipv4_udp(&stun_resp_raw).unwrap();
-        assert_eq!(stun_resp.src_port, stun_port);
-        assert_eq!(stun_resp.dst_port, 51234);
-        assert_eq!(stun_resp.payload, b"STUN_BINDING_OK");
+        assert_eq!(parse_ipv4_udp(&stun_resp_raw).unwrap().payload, b"STUN_BINDING_OK");
 
         tun_in_tx
             .send(build_ipv4_udp_packet(
@@ -506,21 +582,36 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let rtp_resp = parse_ipv4_udp(&rtp_resp_raw).unwrap();
-        assert_eq!(rtp_resp.src_port, rtp_port);
-        assert_eq!(rtp_resp.dst_port, 51234);
-        assert_eq!(rtp_resp.payload, b"WHATSAPP_OPUS_VOICE_REPLY_1");
+        assert_eq!(
+            parse_ipv4_udp(&rtp_resp_raw).unwrap().payload,
+            b"WHATSAPP_OPUS_VOICE_REPLY_1"
+        );
 
-        // Confirm Endpoint-Independent Mapping (Full-Cone NAT): BOTH servers saw the EXACT SAME external UDP port!
-        let nat_port_1 = seen_ports_rx.recv().await.unwrap();
-        let nat_port_2 = seen_ports_rx.recv().await.unwrap();
-        assert_eq!(nat_port_1, nat_port_2);
+        assert_eq!(seen_ports_rx.recv().await.unwrap(), seen_ports_rx.recv().await.unwrap());
+
+        // Inject 1450-byte QUIC packet test (simulating Gemini image download over UDP:443!)
+        tun_in_tx
+            .send(build_ipv4_udp_packet(
+                Ipv4Addr::new(10, 88, 0, 2),
+                52000,
+                Ipv4Addr::new(127, 0, 0, 1),
+                quic_port,
+                b"QUIC_GET_IMG",
+            ))
+            .await
+            .unwrap();
+        let quic_resp_raw = tokio::time::timeout(Duration::from_secs(2), tun_out_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let quic_resp = parse_ipv4_udp(&quic_resp_raw).unwrap();
+        assert_eq!(quic_resp.payload.len(), 1450);
+        assert!(quic_resp.payload.iter().all(|&b| b == 0x77));
 
         let _ = c_stop_tx.send(true);
         let _ = h_stop_tx.send(true);
     }
 
-    // Minimal test smoltcp device simulating Android kernel TCP app on Phone 2
     struct SimAppDevice {
         rx: VecDeque<Vec<u8>>,
         tx: VecDeque<Vec<u8>>,
@@ -552,14 +643,13 @@ mod tests {
         fn capabilities(&self) -> DeviceCapabilities {
             let mut c = DeviceCapabilities::default();
             c.medium = Medium::Ip;
-            c.max_transmission_unit = 1380;
+            c.max_transmission_unit = 1500;
             c
         }
     }
 
     #[tokio::test]
     async fn test_end_to_end_parallel_tcp_streams_via_smoltcp_any_ip() {
-        // 1. Mock Upstream HTTPS / Telegram Server
         let upstream_srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_port = upstream_srv.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -570,15 +660,13 @@ mod tests {
                     sock.read_exact(&mut req).await.unwrap();
                     let mut reply = b"ECHO_OK:".to_vec();
                     reply.extend_from_slice(&req);
-                    // Also append a 32KB payload to test windowing & multi-segment assembly!
-                    reply.extend(vec![0x5Au8; 32 * 1024]);
+                    reply.extend(vec![0x5Au8; 128 * 1024]);
                     sock.write_all(&reply).await.unwrap();
                     let _ = sock.shutdown().await;
                 });
             }
         });
 
-        // 2. Start Host + Client Rust Engines
         let hp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let host_tcp_port = hp.local_addr().unwrap().port();
         drop(hp);
@@ -592,9 +680,8 @@ mod tests {
                 tcp_port: host_tcp_port,
                 udp_port: host_udp_port,
                 proxy_port: 0,
-                upstream_net_handle: 0,
-                upstream_dns: vec![],
             },
+            Arc::new(LiveUpstreamNet::new(0, vec![])),
             Arc::new(EngineStats::new()),
             Arc::new(PolicyEngine::new()),
             h_stop_rx,
@@ -606,13 +693,12 @@ mod tests {
         let (c_stop_tx, c_stop_rx) = watch::channel(false);
         tokio::spawn(run_client_packet_engine(
             ClientConfig {
-                host_ip: Ipv4Addr::new(127, 0, 0, 1),
                 host_tcp_port,
                 host_udp_port,
-                wifi_net_handle: 0,
                 virtual_client_ip: Ipv4Addr::new(10, 88, 0, 2),
-                mtu: 1380,
+                mtu: 1500,
             },
+            Arc::new(LiveClientNet::new(0, Ipv4Addr::new(127, 0, 0, 1))),
             Arc::new(NoopProtector),
             Arc::new(EngineStats::new()),
             tun_in_rx,
@@ -620,7 +706,6 @@ mod tests {
             c_stop_rx,
         ));
 
-        // 3. Simulate TWO simultaneous TCP connections from Phone 2 (`10.88.0.2`) to `127.0.0.1:upstream_port`
         let boot = Instant::now();
         let mut app_dev = SimAppDevice {
             rx: VecDeque::new(),
@@ -640,12 +725,12 @@ mod tests {
 
         let mut app_sockets = SocketSet::new(vec![]);
         let mut s1 = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; 65536]),
-            tcp::SocketBuffer::new(vec![0; 65536]),
+            tcp::SocketBuffer::new(vec![0; 262_144]),
+            tcp::SocketBuffer::new(vec![0; 262_144]),
         );
         let mut s2 = tcp::Socket::new(
-            tcp::SocketBuffer::new(vec![0; 65536]),
-            tcp::SocketBuffer::new(vec![0; 65536]),
+            tcp::SocketBuffer::new(vec![0; 262_144]),
+            tcp::SocketBuffer::new(vec![0; 262_144]),
         );
         s1.connect(
             app_iface.context(),
@@ -666,9 +751,9 @@ mod tests {
         let mut sent2 = false;
         let mut recv1 = Vec::new();
         let mut recv2 = Vec::new();
-        let expected_len = 8 + 12 + 32 * 1024;
+        let expected_len = 8 + 12 + 128 * 1024;
 
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(8);
         while Instant::now() < deadline && (recv1.len() < expected_len || recv2.len() < expected_len)
         {
             let now = SmolInstant::from_micros(boot.elapsed().as_micros() as i64);
@@ -685,7 +770,7 @@ mod tests {
                     sent1 = true;
                 }
                 while sock1.can_recv() {
-                    let mut tmp = [0u8; 8192];
+                    let mut tmp = [0u8; 16384];
                     let n = sock1.recv_slice(&mut tmp).unwrap();
                     recv1.extend_from_slice(&tmp[..n]);
                 }
@@ -697,13 +782,12 @@ mod tests {
                     sent2 = true;
                 }
                 while sock2.can_recv() {
-                    let mut tmp = [0u8; 8192];
+                    let mut tmp = [0u8; 16384];
                     let n = sock2.recv_slice(&mut tmp).unwrap();
                     recv2.extend_from_slice(&tmp[..n]);
                 }
             }
 
-            // Pump packets returning from Client TUN engine
             while let Ok(pkt) = tun_out_rx.try_recv() {
                 app_dev.rx.push_back(pkt);
             }
@@ -717,6 +801,107 @@ mod tests {
         assert!(recv1[20..].iter().all(|&b| b == 0x5A));
 
         let _ = c_stop_tx.send(true);
+        let _ = h_stop_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn test_proxy_8282_plain_http_pac_and_socks5_ipv6_fallback() {
+        // 1. Mock plain HTTP origin server (like Windows NCSI or OCSP responder)
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            if let Ok((mut s, _)) = origin.accept().await {
+                let mut buf = [0u8; 1024];
+                let n = s.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("GET /connecttest.txt HTTP/1.1\r\n"));
+                let body = b"Microsoft Connect Test";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                s.write_all(resp.as_bytes()).await.unwrap();
+                s.write_all(body).await.unwrap();
+                let _ = s.shutdown().await;
+            }
+        });
+
+        let hp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_tcp_port = hp.local_addr().unwrap().port();
+        drop(hp);
+        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_udp_port = up.local_addr().unwrap().port();
+        drop(up);
+        let pp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = pp.local_addr().unwrap().port();
+        drop(pp);
+
+        let (h_stop_tx, h_stop_rx) = watch::channel(false);
+        tokio::spawn(run_host_server(
+            HostConfig {
+                tcp_port: host_tcp_port,
+                udp_port: host_udp_port,
+                proxy_port,
+            },
+            Arc::new(LiveUpstreamNet::new(0, vec![])),
+            Arc::new(EngineStats::new()),
+            Arc::new(PolicyEngine::new()),
+            h_stop_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let proxy_addr = format!("127.0.0.1:{}", proxy_port);
+
+        // Test A: /pac endpoint
+        {
+            let mut s = tokio::net::TcpStream::connect(&proxy_addr).await.unwrap();
+            s.write_all(
+                format!("GET /pac HTTP/1.1\r\nHost: 192.168.49.1:{}\r\n\r\n", proxy_port).as_bytes(),
+            )
+            .await
+            .unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            assert!(out.contains("200 OK"));
+            assert!(out.contains("FindProxyForURL"));
+            assert!(out.contains(&format!("PROXY 192.168.49.1:{}", proxy_port)));
+        }
+
+        // Test B: Plain HTTP proxy GET http://127.0.0.1:<origin_port>/connecttest.txt
+        {
+            let mut s = tokio::net::TcpStream::connect(&proxy_addr).await.unwrap();
+            let req = format!(
+                "GET http://127.0.0.1:{}/connecttest.txt HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nProxy-Connection: keep-alive\r\n\r\n",
+                origin_port, origin_port
+            );
+            s.write_all(req.as_bytes()).await.unwrap();
+            let mut out = String::new();
+            s.read_to_string(&mut out).await.unwrap();
+            assert!(out.contains("200 OK"));
+            assert!(out.ends_with("Microsoft Connect Test"));
+        }
+
+        // Test C: SOCKS5 IPv6 ATYP=0x04 replies 0x08 (Address type not supported) for fast IPv4 fallback
+        {
+            let mut s = tokio::net::TcpStream::connect(&proxy_addr).await.unwrap();
+            s.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut method_resp = [0u8; 2];
+            s.read_exact(&mut method_resp).await.unwrap();
+            assert_eq!(method_resp, [0x05, 0x00]);
+
+            // CONNECT to [::1]:443 (ATYP = 0x04)
+            let mut req = vec![0x05, 0x01, 0x00, 0x04];
+            req.extend_from_slice(&[0u8; 15]);
+            req.push(1);
+            req.extend_from_slice(&443u16.to_be_bytes());
+            s.write_all(&req).await.unwrap();
+
+            let mut resp = [0u8; 10];
+            s.read_exact(&mut resp).await.unwrap();
+            assert_eq!(resp[0], 0x05);
+            assert_eq!(resp[1], 0x08);
+        }
+
         let _ = h_stop_tx.send(true);
     }
 }

@@ -1,5 +1,9 @@
-use crate::ip_packet::{extract_dns_qname, extract_tls_sni};
-use crate::net_bind::{bind_protected_udp, connect_protected_tcp};
+use crate::ip_packet::{
+    build_dns_a_query, extract_dns_qname, extract_tls_sni, parse_dns_first_ipv4,
+};
+use crate::net_bind::{
+    bind_protected_udp, connect_protected_tcp, connect_protected_tcp_with_retry,
+};
 use crate::policy::PolicyEngine;
 use crate::protocol::{
     read_udp_frame_over_tcp, UdpTunnelFrame, CMD_HEALTH_PING, CMD_TCP_CONNECT, CMD_UDP_OVER_TCP,
@@ -9,20 +13,20 @@ use crate::stats::EngineStats;
 use std::collections::{HashMap, HashSet};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
+
+static DNS_TX_ID_SEQ: AtomicU16 = AtomicU16::new(100);
 
 #[derive(Debug, Clone)]
 pub struct HostConfig {
     pub tcp_port: u16,
     pub udp_port: u16,
     pub proxy_port: u16,
-    pub upstream_net_handle: u64,
-    pub upstream_dns: Vec<SocketAddr>,
 }
 
 impl Default for HostConfig {
@@ -31,12 +35,52 @@ impl Default for HostConfig {
             tcp_port: crate::protocol::DEFAULT_TCP_TUNNEL_PORT,
             udp_port: crate::protocol::DEFAULT_UDP_TUNNEL_PORT,
             proxy_port: crate::protocol::DEFAULT_PROXY_PORT,
-            upstream_net_handle: 0,
-            upstream_dns: vec![
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53),
-                SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53),
-            ],
         }
+    }
+}
+
+/// Live upstream network handle and DNS list updated dynamically by Android NetworkCallback.
+pub struct LiveUpstreamNet {
+    pub net_handle: AtomicU64,
+    dns_servers: RwLock<Vec<SocketAddr>>,
+}
+
+impl LiveUpstreamNet {
+    pub fn new(net_handle: u64, dns_servers: Vec<SocketAddr>) -> Self {
+        Self {
+            net_handle: AtomicU64::new(net_handle),
+            dns_servers: RwLock::new(Self::normalize_dns(dns_servers)),
+        }
+    }
+
+    pub fn handle(&self) -> u64 {
+        self.net_handle.load(Ordering::Relaxed)
+    }
+
+    pub fn dns_list(&self) -> Vec<SocketAddr> {
+        self.dns_servers
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| Self::normalize_dns(Vec::new()))
+    }
+
+    pub fn update(&self, net_handle: u64, dns_servers: Vec<SocketAddr>) {
+        self.net_handle.store(net_handle, Ordering::Relaxed);
+        if let Ok(mut guard) = self.dns_servers.write() {
+            *guard = Self::normalize_dns(dns_servers);
+        }
+    }
+
+    fn normalize_dns(mut dns: Vec<SocketAddr>) -> Vec<SocketAddr> {
+        let fallback_8888 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
+        let fallback_1111 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
+        if !dns.contains(&fallback_8888) {
+            dns.push(fallback_8888);
+        }
+        if !dns.contains(&fallback_1111) {
+            dns.push(fallback_1111);
+        }
+        dns
     }
 }
 
@@ -74,11 +118,12 @@ struct FlowKey {
 }
 
 struct SharedHostCtx {
-    cfg: HostConfig,
+    live_net: Arc<LiveUpstreamNet>,
     stats: Arc<EngineStats>,
     policy: Arc<PolicyEngine>,
     udp_flows: Mutex<HashMap<FlowKey, Arc<UdpSocket>>>,
     known_clients: Mutex<HashSet<IpAddr>>,
+    dns_cache: Mutex<HashMap<String, (Ipv4Addr, Instant)>>,
 }
 
 impl SharedHostCtx {
@@ -96,21 +141,12 @@ impl SharedHostCtx {
 
 /// Run the Host Engine until `shutdown_rx` signals `true`.
 pub async fn run_host_server(
-    mut cfg: HostConfig,
+    cfg: HostConfig,
+    live_net: Arc<LiveUpstreamNet>,
     stats: Arc<EngineStats>,
     policy: Arc<PolicyEngine>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    // Ensure fallback DNS servers are always appended after router's DHCP DNS
-    let fallback_8888 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 53);
-    let fallback_1111 = SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 53);
-    if !cfg.upstream_dns.contains(&fallback_8888) {
-        cfg.upstream_dns.push(fallback_8888);
-    }
-    if !cfg.upstream_dns.contains(&fallback_1111) {
-        cfg.upstream_dns.push(fallback_1111);
-    }
-
     let tcp_listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], cfg.tcp_port))).await?;
     let udp_listener = Arc::new(
         UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], cfg.udp_port))).await?,
@@ -126,24 +162,25 @@ pub async fn run_host_server(
     stats.reset_counters();
     stats.host_running.store(true, Ordering::Relaxed);
     stats.log(format!(
-        "تم تشغيل محرك المضيف Rust (TCP:{} | UDP:{} | DNS:{:?})",
-        cfg.tcp_port, cfg.udp_port, cfg.upstream_dns
+        "تم تشغيل محرك المضيف Rust (TCP:{} | UDP:{} | Proxy:{})",
+        cfg.tcp_port, cfg.udp_port, cfg.proxy_port
     ));
 
     let ctx = Arc::new(SharedHostCtx {
-        cfg,
+        live_net: live_net.clone(),
         stats: stats.clone(),
         policy,
         udp_flows: Mutex::new(HashMap::new()),
         known_clients: Mutex::new(HashSet::new()),
+        dns_cache: Mutex::new(HashMap::new()),
     });
 
-    // Spawn Fast-Path UDP Relay Loop (for WhatsApp / Telegram STUN/TURN/RTP VoIP & QUIC)
+    // Spawn Fast-Path UDP Relay Loop (WhatsApp/Telegram VoIP + Google QUIC HTTP/3)
     let udp_ctx = ctx.clone();
     let udp_sock_loop = udp_listener.clone();
     let mut udp_shutdown = shutdown_rx.clone();
     let udp_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
+        let mut buf = vec![0u8; 65536];
         loop {
             tokio::select! {
                 _ = udp_shutdown.changed() => {
@@ -182,7 +219,47 @@ pub async fn run_host_server(
         }
     });
 
-    // Optional Standard SOCKS5 + HTTP CONNECT listener on :8282
+    // Spawn Upstream Wi-Fi Radio & Voucher Session Keepalive Task (every 18s)
+    // Prevents Android Wi-Fi STA power-save dormancy and MikroTik idle-timeout disconnection.
+    let ka_ctx = ctx.clone();
+    let mut ka_shutdown = shutdown_rx.clone();
+    let keepalive_task = tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_secs(18));
+        interval.tick().await; // skip immediate first tick
+        loop {
+            tokio::select! {
+                _ = ka_shutdown.changed() => {
+                    if *ka_shutdown.borrow() {
+                        break;
+                    }
+                }
+                _ = interval.tick() => {
+                    let net_handle = ka_ctx.live_net.handle();
+                    if let (Some(dns_server), Some(query)) = (
+                        ka_ctx.live_net.dns_list().first().copied(),
+                        build_dns_a_query("gstatic.com", 0x4D57),
+                    ) {
+                        if let Ok(sock) = bind_protected_udp(
+                            SocketAddr::from(([0, 0, 0, 0], 0)),
+                            net_handle,
+                            None,
+                        ) {
+                            if sock.send_to(&query, dns_server).await.is_ok() {
+                                let mut rbuf = [0u8; 256];
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(1500),
+                                    sock.recv_from(&mut rbuf),
+                                )
+                                .await;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    // Dual-Protocol Proxy listener on :8282 (HTTP + HTTPS CONNECT + SOCKS5 + /pac)
     let proxy_task = if let Some(plistener) = proxy_listener {
         let pctx = ctx.clone();
         let mut p_shutdown = shutdown_rx.clone();
@@ -196,10 +273,12 @@ pub async fn run_host_server(
                     }
                     accept_res = plistener.accept() => {
                         let Ok((stream, peer)) = accept_res else { continue; };
+                        let _ = stream.set_nodelay(true);
                         pctx.note_client_ip(peer.ip());
                         let c = pctx.clone();
+                        let s_rx = p_shutdown.clone();
                         tokio::spawn(async move {
-                            let _ = handle_standard_proxy_client(c, stream).await;
+                            let _ = handle_standard_proxy_client(c, stream, s_rx).await;
                         });
                     }
                 }
@@ -234,6 +313,7 @@ pub async fn run_host_server(
     }
 
     udp_task.abort();
+    keepalive_task.abort();
     if let Some(t) = proxy_task {
         t.abort();
     }
@@ -283,11 +363,12 @@ async fn handle_tunnel_tcp_client(
             let dst_port = u16::from_be_bytes([target_buf[4], target_buf[5]]);
             let target = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
 
-            let remote = match connect_protected_tcp(
+            let remote = match connect_protected_tcp_with_retry(
                 target,
-                ctx.cfg.upstream_net_handle,
+                &ctx.live_net.net_handle,
                 None,
-                Duration::from_secs(12),
+                Duration::from_secs(20),
+                1,
             )
             .await
             {
@@ -341,7 +422,10 @@ async fn handle_tunnel_tcp_client(
                     }
                     frame_res = read_udp_frame_over_tcp(&mut reader) => {
                         let Ok(frame) = frame_res else { break; };
-                        if frame.frame_type == UDP_FRAME_DATA {
+                        if frame.frame_type == UDP_FRAME_PING {
+                            let pong = UdpTunnelFrame::encode_pong(frame.client_src_port).to_vec();
+                            sink.send_encoded(pong).await;
+                        } else if frame.frame_type == UDP_FRAME_DATA {
                             dispatch_client_udp_datagram(
                                 ctx.clone(),
                                 sink_id,
@@ -361,6 +445,8 @@ async fn handle_tunnel_tcp_client(
     }
 }
 
+/// Independent half-close-safe bidirectional TCP relay so closing the client write half
+/// never aborts active image/file downloads arriving from the upstream server.
 async fn relay_bidirectional_tcp(
     ctx: Arc<SharedHostCtx>,
     mut client: TcpStream,
@@ -373,11 +459,17 @@ async fn relay_bidirectional_tcp(
     let stats_up = ctx.stats.clone();
     let policy_up = ctx.policy.clone();
 
-    let up_fut = async {
-        let mut buf = vec![0u8; 32 * 1024];
+    let mut up_fut = Box::pin(async {
+        let mut buf = vec![0u8; 64 * 1024];
         let mut first_packet = true;
         loop {
-            let n = c_read.read(&mut buf).await?;
+            let n = match tokio::time::timeout(Duration::from_secs(180), c_read.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => {
+                    let _ = r_write.shutdown().await;
+                    break;
+                }
+            };
             if n == 0 {
                 let _ = r_write.shutdown().await;
                 break;
@@ -389,42 +481,69 @@ async fn relay_bidirectional_tcp(
                     if policy_up.is_domain_blocked(&sni) {
                         stats_up.blocked_requests.fetch_add(1, Ordering::Relaxed);
                         stats_up.log(format!("حظر نطاق TLS SNI: {}", sni));
-                        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "Blocked SNI"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "Blocked SNI",
+                        ));
                     }
                 }
             }
             stats_up.bytes_up.fetch_add(n as u64, Ordering::Relaxed);
-            r_write.write_all(&buf[..n]).await?;
+            if r_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
         }
         Ok::<(), io::Error>(())
-    };
+    });
 
     let stats_down = ctx.stats.clone();
-    let down_fut = async {
-        let mut buf = vec![0u8; 32 * 1024];
+    let mut down_fut = Box::pin(async {
+        let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let n = r_read.read(&mut buf).await?;
+            let n = match tokio::time::timeout(Duration::from_secs(180), r_read.read(&mut buf)).await {
+                Ok(Ok(n)) => n,
+                _ => {
+                    let _ = c_write.flush().await;
+                    let _ = c_write.shutdown().await;
+                    break;
+                }
+            };
             if n == 0 {
+                let _ = c_write.flush().await;
                 let _ = c_write.shutdown().await;
                 break;
             }
             stats_down.bytes_down.fetch_add(n as u64, Ordering::Relaxed);
-            c_write.write_all(&buf[..n]).await?;
+            if c_write.write_all(&buf[..n]).await.is_err() {
+                break;
+            }
         }
         Ok::<(), io::Error>(())
-    };
+    });
 
     tokio::select! {
         _ = shutdown_rx.changed() => Ok(()),
-        res = async { tokio::try_join!(up_fut, down_fut) } => {
-            res.map(|_| ())
+        res = &mut up_fut => {
+            if res.is_err() {
+                return res;
+            }
+            tokio::select! {
+                _ = shutdown_rx.changed() => Ok(()),
+                _ = &mut down_fut => Ok(()),
+            }
+        }
+        _ = &mut down_fut => {
+            tokio::select! {
+                _ = shutdown_rx.changed() => Ok(()),
+                _ = tokio::time::timeout(Duration::from_secs(15), &mut up_fut) => Ok(()),
+            }
         }
     }
 }
 
 /// Dispatch a client UDP datagram:
 /// - Port 53 -> Smart Voucher-Aware DNS Resolver (queries MikroTik/Router DNS + TCP:53 fallback!)
-/// - All other ports -> Endpoint-Independent Mapping (Full-Cone) UDP NAT flow (ideal for WhatsApp/Telegram VoIP STUN/RTP & QUIC!)
+/// - All other ports -> Endpoint-Independent Mapping (Full-Cone) UDP NAT flow (VoIP STUN/RTP & QUIC)
 fn dispatch_client_udp_datagram(
     ctx: Arc<SharedHostCtx>,
     sink_id: u64,
@@ -460,7 +579,7 @@ fn dispatch_client_udp_datagram(
         None => {
             let Ok(new_sock) = bind_protected_udp(
                 SocketAddr::from(([0, 0, 0, 0], 0)),
-                ctx.cfg.upstream_net_handle,
+                ctx.live_net.handle(),
                 None,
             ) else {
                 return;
@@ -473,13 +592,13 @@ fn dispatch_client_udp_datagram(
                     .store(guard.len() as u64, Ordering::Relaxed);
             }
 
-            // Spawn Full-Cone UDP Receiver Loop for this client source port
+            // Spawn Full-Cone UDP Receiver Loop for this client source port (64KB buffer for QUIC)
             let rx_sock = arc_sock.clone();
             let rx_ctx = ctx.clone();
             let rx_sink = sink;
             let mut rx_shutdown = shutdown_rx;
             tokio::spawn(async move {
-                let mut buf = vec![0u8; 4096];
+                let mut buf = vec![0u8; 65536];
                 loop {
                     tokio::select! {
                         _ = rx_shutdown.changed() => {
@@ -487,7 +606,7 @@ fn dispatch_client_udp_datagram(
                                 break;
                             }
                         }
-                        recv_res = tokio::time::timeout(Duration::from_secs(120), rx_sock.recv_from(&mut buf)) => {
+                        recv_res = tokio::time::timeout(Duration::from_secs(180), rx_sock.recv_from(&mut buf)) => {
                             let Ok(Ok((n, remote_addr))) = recv_res else {
                                 break;
                             };
@@ -526,10 +645,69 @@ fn dispatch_client_udp_datagram(
     });
 }
 
-/// Smart DNS Resolver tailored for MikroTik / Voucher Hotspot networks:
-/// 1) Parses QNAME for telemetry & policy filtering.
-/// 2) Tries the Host's active DHCP DNS server(s) first (critical when MikroTik intercepts/blocks external 8.8.8.8:53!).
-/// 3) Falls back across backup DNS servers over UDP:53, and finally DNS-over-TCP (TCP:53) if UDP:53 is throttled.
+/// Forward raw wire DNS query over live upstream network (UDP:53 then TCP:53 fallback).
+async fn forward_raw_dns_query(live_net: &LiveUpstreamNet, query: &[u8]) -> Option<Vec<u8>> {
+    let net_handle = live_net.handle();
+    let dns_servers = live_net.dns_list();
+
+    for &dns_server in &dns_servers {
+        if let Ok(sock) =
+            bind_protected_udp(SocketAddr::from(([0, 0, 0, 0], 0)), net_handle, None)
+        {
+            if sock.send_to(query, dns_server).await.is_ok() {
+                let mut rbuf = [0u8; 4096];
+                if let Ok(Ok((n, _))) =
+                    tokio::time::timeout(Duration::from_millis(1500), sock.recv_from(&mut rbuf))
+                        .await
+                {
+                    if n >= 12 {
+                        return Some(rbuf[..n].to_vec());
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback: DNS-over-TCP (RFC 1035 Section 4.2.2) in case voucher router drops UDP:53
+    for &dns_server in dns_servers.iter().take(2) {
+        if let Ok(mut tcp) = connect_protected_tcp(
+            dns_server,
+            net_handle,
+            None,
+            Duration::from_millis(2000),
+        )
+        .await
+        {
+            let qlen = (query.len() as u16).to_be_bytes();
+            if tcp.write_all(&qlen).await.is_ok()
+                && tcp.write_all(query).await.is_ok()
+                && tcp.flush().await.is_ok()
+            {
+                let mut len_buf = [0u8; 2];
+                if tokio::time::timeout(Duration::from_millis(2000), tcp.read_exact(&mut len_buf))
+                    .await
+                    .is_ok()
+                {
+                    let rlen = u16::from_be_bytes(len_buf) as usize;
+                    if (12..=4096).contains(&rlen) {
+                        let mut rbuf = vec![0u8; rlen];
+                        if tokio::time::timeout(
+                            Duration::from_millis(2000),
+                            tcp.read_exact(&mut rbuf),
+                        )
+                        .await
+                        .is_ok()
+                        {
+                            return Some(rbuf);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 async fn handle_smart_dns_query(
     ctx: Arc<SharedHostCtx>,
     sink: UdpReplySink,
@@ -555,84 +733,63 @@ async fn handle_smart_dns_query(
         }
     }
 
-    // 1. Try UDP:53 across configured upstream DNS servers (router DNS first!)
-    for &dns_server in &ctx.cfg.upstream_dns {
-        if let Ok(sock) = bind_protected_udp(
-            SocketAddr::from(([0, 0, 0, 0], 0)),
-            ctx.cfg.upstream_net_handle,
-            None,
-        ) {
-            if sock.send_to(&frame.payload, dns_server).await.is_ok() {
-                let mut rbuf = [0u8; 2048];
-                if let Ok(Ok((n, _))) =
-                    tokio::time::timeout(Duration::from_millis(1200), sock.recv_from(&mut rbuf))
-                        .await
-                {
-                    if n >= 12 {
-                        ctx.stats.udp_packets_rx.fetch_add(1, Ordering::Relaxed);
-                        ctx.stats.bytes_down.fetch_add(n as u64, Ordering::Relaxed);
-                        let encoded = UdpTunnelFrame::encode_data(
-                            frame.client_src_port,
-                            frame.peer_ip,
-                            frame.peer_port,
-                            &rbuf[..n],
-                        );
-                        sink.send_encoded(encoded).await;
-                        return;
-                    }
-                }
+    if let Some(resp) = forward_raw_dns_query(&ctx.live_net, &frame.payload).await {
+        ctx.stats.udp_packets_rx.fetch_add(1, Ordering::Relaxed);
+        ctx.stats
+            .bytes_down
+            .fetch_add(resp.len() as u64, Ordering::Relaxed);
+        let encoded = UdpTunnelFrame::encode_data(
+            frame.client_src_port,
+            frame.peer_ip,
+            frame.peer_port,
+            &resp,
+        );
+        sink.send_encoded(encoded).await;
+    }
+}
+
+/// Resolve domain to IPv4 through the Voucher Router's DNS + upstream net_handle first,
+/// avoiding Android's `getaddrinfo` failures on captive-portal/unvalidated networks.
+async fn resolve_domain_ipv4_smart(
+    ctx: &Arc<SharedHostCtx>,
+    host: &str,
+    port: u16,
+) -> io::Result<SocketAddr> {
+    let clean = host.trim().trim_matches(|c| c == '[' || c == ']');
+    if let Ok(ip) = clean.parse::<Ipv4Addr>() {
+        return Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)));
+    }
+
+    let key = clean.to_ascii_lowercase();
+    if let Ok(guard) = ctx.dns_cache.lock() {
+        if let Some((ip, ts)) = guard.get(&key) {
+            if ts.elapsed() < Duration::from_secs(120) {
+                return Ok(SocketAddr::V4(SocketAddrV4::new(*ip, port)));
             }
         }
     }
 
-    // 2. Fallback: DNS-over-TCP (RFC 1035 Section 4.2.2) in case voucher router drops UDP:53
-    for &dns_server in ctx.cfg.upstream_dns.iter().take(2) {
-        if let Ok(mut tcp) = connect_protected_tcp(
-            dns_server,
-            ctx.cfg.upstream_net_handle,
-            None,
-            Duration::from_millis(1800),
-        )
-        .await
-        {
-            let qlen = (frame.payload.len() as u16).to_be_bytes();
-            if tcp.write_all(&qlen).await.is_ok()
-                && tcp.write_all(&frame.payload).await.is_ok()
-                && tcp.flush().await.is_ok()
-            {
-                let mut len_buf = [0u8; 2];
-                if tokio::time::timeout(Duration::from_millis(1800), tcp.read_exact(&mut len_buf))
-                    .await
-                    .is_ok()
-                {
-                    let rlen = u16::from_be_bytes(len_buf) as usize;
-                    if (12..=4096).contains(&rlen) {
-                        let mut rbuf = vec![0u8; rlen];
-                        if tokio::time::timeout(
-                            Duration::from_millis(1800),
-                            tcp.read_exact(&mut rbuf),
-                        )
-                        .await
-                        .is_ok()
-                        {
-                            ctx.stats.udp_packets_rx.fetch_add(1, Ordering::Relaxed);
-                            ctx.stats
-                                .bytes_down
-                                .fetch_add(rlen as u64, Ordering::Relaxed);
-                            let encoded = UdpTunnelFrame::encode_data(
-                                frame.client_src_port,
-                                frame.peer_ip,
-                                frame.peer_port,
-                                &rbuf,
-                            );
-                            sink.send_encoded(encoded).await;
-                            return;
-                        }
+    let tx_id = DNS_TX_ID_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(query) = build_dns_a_query(&key, tx_id) {
+        if let Some(resp) = forward_raw_dns_query(&ctx.live_net, &query).await {
+            if let Some(ip) = parse_dns_first_ipv4(&resp) {
+                if let Ok(mut guard) = ctx.dns_cache.lock() {
+                    if guard.len() > 512 {
+                        guard.clear();
                     }
+                    guard.insert(key, (ip, Instant::now()));
                 }
+                return Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)));
             }
         }
     }
+
+    // Fallback to OS resolver (e.g. for localhost or /etc/hosts)
+    let resolved = tokio::net::lookup_host((clean.to_string(), port))
+        .await?
+        .find(|a| a.is_ipv4())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "DNS lookup failed"))?;
+    Ok(resolved)
 }
 
 fn build_dns_nxdomain_reply(query: &[u8]) -> Option<Vec<u8>> {
@@ -645,13 +802,17 @@ fn build_dns_nxdomain_reply(query: &[u8]) -> Option<Vec<u8>> {
     Some(resp)
 }
 
-/// Dual-protocol SOCKS5 + HTTP CONNECT proxy on `:8282` for optional PC/laptop convenience.
+/// Dual-protocol SOCKS5 + HTTP CONNECT + Plain HTTP + `/pac` proxy on `:8282`
+/// (Powers Laptop browsers, Windows NCSI, Antigravity IDE, and Telegram Desktop).
 async fn handle_standard_proxy_client(
     ctx: Arc<SharedHostCtx>,
     mut stream: TcpStream,
+    mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
     let mut first = [0u8; 1];
-    stream.peek(&mut first).await?;
+    tokio::time::timeout(Duration::from_secs(15), stream.peek(&mut first))
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Proxy peek timeout"))??;
 
     if first[0] == 0x05 {
         // SOCKS5 (RFC 1928)
@@ -665,7 +826,6 @@ async fn handle_standard_proxy_client(
         let mut req_hdr = [0u8; 4];
         stream.read_exact(&mut req_hdr).await?;
         if req_hdr[1] != 0x01 {
-            // Only CONNECT needed on fallback port
             let _ = stream
                 .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
@@ -695,20 +855,40 @@ async fn handle_standard_proxy_client(
                         .await;
                     return Ok(());
                 }
-                let resolved = tokio::net::lookup_host((host, port))
-                    .await?
-                    .find(|a| a.is_ipv4())
-                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "DNS lookup failed"))?;
-                resolved
+                match resolve_domain_ipv4_smart(&ctx, &host, port).await {
+                    Ok(addr) => addr,
+                    Err(_) => {
+                        let _ = stream
+                            .write_all(&[0x05, 0x04, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        return Ok(());
+                    }
+                }
             }
-            _ => return Ok(()),
+            0x04 => {
+                // Consume IPv6 address (16B) + port (2B) and reply 0x08 (Address type not supported)
+                // so Antigravity / Chrome Happy Eyeballs immediately falls back to IPv4!
+                let mut ipv6_port = [0u8; 18];
+                let _ = stream.read_exact(&mut ipv6_port).await;
+                let _ = stream
+                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                return Ok(());
+            }
+            _ => {
+                let _ = stream
+                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .await;
+                return Ok(());
+            }
         };
 
-        let remote = match connect_protected_tcp(
+        let remote = match connect_protected_tcp_with_retry(
             target_addr,
-            ctx.cfg.upstream_net_handle,
+            &ctx.live_net.net_handle,
             None,
-            Duration::from_secs(12),
+            Duration::from_secs(20),
+            1,
         )
         .await
         {
@@ -724,47 +904,233 @@ async fn handle_standard_proxy_client(
         stream
             .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await?;
-        let (_tx, mut dummy_rx) = watch::channel(false);
-        relay_bidirectional_tcp(ctx, stream, remote, &mut dummy_rx).await
+        ctx.stats.tcp_active.fetch_add(1, Ordering::Relaxed);
+        ctx.stats.tcp_total.fetch_add(1, Ordering::Relaxed);
+        let res = relay_bidirectional_tcp(ctx.clone(), stream, remote, &mut shutdown_rx).await;
+        ctx.stats.tcp_active.fetch_sub(1, Ordering::Relaxed);
+        res
     } else {
-        // HTTP CONNECT
-        let mut req_buf = Vec::with_capacity(1024);
-        let mut byte = [0u8; 1];
-        while req_buf.len() < 8192 {
-            if stream.read_exact(&mut byte).await.is_err() {
+        // HTTP CONNECT + Plain HTTP + /pac
+        let mut req_buf = Vec::with_capacity(2048);
+        let mut tmp = [0u8; 2048];
+        let hdr_end = loop {
+            if let Some(pos) = find_crlfcrlf(&req_buf) {
+                break pos;
+            }
+            if req_buf.len() >= 32 * 1024 {
+                let _ = stream
+                    .write_all(b"HTTP/1.1 431 Request Header Fields Too Large\r\n\r\n")
+                    .await;
                 return Ok(());
             }
-            req_buf.push(byte[0]);
-            if req_buf.ends_with(b"\r\n\r\n") {
-                break;
-            }
-        }
-        let req_str = String::from_utf8_lossy(&req_buf);
-        let first_line = req_str.lines().next().unwrap_or("");
+            let n = match tokio::time::timeout(Duration::from_secs(15), stream.read(&mut tmp)).await {
+                Ok(Ok(n)) if n > 0 => n,
+                _ => return Ok(()),
+            };
+            req_buf.extend_from_slice(&tmp[..n]);
+        };
+
+        let header_str = String::from_utf8_lossy(&req_buf[..hdr_end]).to_string();
+        let leftover_body = &req_buf[hdr_end + 4..];
+
+        let mut lines = header_str.split("\r\n");
+        let first_line = lines.next().unwrap_or("");
         let parts: Vec<&str> = first_line.split_whitespace().collect();
-        if parts.len() < 2 || !parts[0].eq_ignore_ascii_case("CONNECT") {
-            let _ = stream
-                .write_all(b"HTTP/1.1 405 Method Not Allowed\r\n\r\n")
-                .await;
+        if parts.len() < 2 {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return Ok(());
         }
-        let host_port = parts[1];
-        let target_addr = tokio::net::lookup_host(host_port)
-            .await?
-            .find(|a| a.is_ipv4())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "Host not found"))?;
+        let method = parts[0];
+        let target = parts[1];
+        let version = parts.get(2).copied().unwrap_or("HTTP/1.1");
 
-        let remote = connect_protected_tcp(
+        let header_lines: Vec<&str> = lines.collect();
+        let host_header = header_lines
+            .iter()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
+            });
+
+        // 1. Serve PAC Auto-Config if requested directly (/pac or /wpad.dat)
+        if method.eq_ignore_ascii_case("GET")
+            && (target == "/pac" || target == "/wpad.dat" || target.starts_with("/pac?"))
+        {
+            let proxy_host = host_header.unwrap_or("192.168.49.1:8282");
+            let pac_body = format!(
+                "function FindProxyForURL(url, host) {{\n  if (isPlainHostName(host) || shExpMatch(host, \"*.local\") || isInNet(host, \"127.0.0.0\", \"255.0.0.0\") || isInNet(host, \"192.168.0.0\", \"255.255.0.0\") || isInNet(host, \"10.0.0.0\", \"255.0.0.0\")) return \"DIRECT\";\n  return \"PROXY {}; DIRECT\";\n}}\n",
+                proxy_host
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ns-proxy-autoconfig\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n{}",
+                pac_body.len(),
+                pac_body
+            );
+            stream.write_all(resp.as_bytes()).await?;
+            stream.flush().await?;
+            return Ok(());
+        }
+
+        // 2. HTTPS Tunneling via HTTP CONNECT
+        if method.eq_ignore_ascii_case("CONNECT") {
+            let Some((host, port)) = split_host_port(target, 443) else {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+                return Ok(());
+            };
+            ctx.stats.record_domain(&host);
+            if ctx.policy.is_domain_blocked(&host) {
+                ctx.stats.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+                return Ok(());
+            }
+            let target_addr = match resolve_domain_ipv4_smart(&ctx, &host, port).await {
+                Ok(a) => a,
+                Err(_) => {
+                    let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    return Ok(());
+                }
+            };
+            let mut remote = match connect_protected_tcp_with_retry(
+                target_addr,
+                &ctx.live_net.net_handle,
+                None,
+                Duration::from_secs(20),
+                1,
+            )
+            .await
+            {
+                Ok(r) => r,
+                Err(_) => {
+                    let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                    return Ok(());
+                }
+            };
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+            if !leftover_body.is_empty() {
+                remote.write_all(leftover_body).await?;
+            }
+            ctx.stats.tcp_active.fetch_add(1, Ordering::Relaxed);
+            ctx.stats.tcp_total.fetch_add(1, Ordering::Relaxed);
+            let res = relay_bidirectional_tcp(ctx.clone(), stream, remote, &mut shutdown_rx).await;
+            ctx.stats.tcp_active.fetch_sub(1, Ordering::Relaxed);
+            return res;
+        }
+
+        // 3. Plain HTTP Forward Proxy (fixes Windows NCSI, OCSP cert checks, and plain HTTP downloads)
+        let Some((host, port, origin_path)) = parse_plain_http_target(target, host_header) else {
+            let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
+            return Ok(());
+        };
+        ctx.stats.record_domain(&host);
+        if ctx.policy.is_domain_blocked(&host) {
+            ctx.stats.blocked_requests.fetch_add(1, Ordering::Relaxed);
+            let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+            return Ok(());
+        }
+
+        let target_addr = match resolve_domain_ipv4_smart(&ctx, &host, port).await {
+            Ok(a) => a,
+            Err(_) => {
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                return Ok(());
+            }
+        };
+        let mut remote = match connect_protected_tcp_with_retry(
             target_addr,
-            ctx.cfg.upstream_net_handle,
+            &ctx.live_net.net_handle,
             None,
-            Duration::from_secs(12),
+            Duration::from_secs(20),
+            1,
         )
-        .await?;
-        stream
-            .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
-            .await?;
-        let (_tx, mut dummy_rx) = watch::channel(false);
-        relay_bidirectional_tcp(ctx, stream, remote, &mut dummy_rx).await
+        .await
+        {
+            Ok(r) => r,
+            Err(_) => {
+                let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
+                return Ok(());
+            }
+        };
+
+        let mut rebuilt = String::with_capacity(header_str.len() + 64);
+        rebuilt.push_str(&format!("{} {} {}\r\n", method, origin_path, version));
+        let mut has_host = false;
+        for line in header_lines {
+            if let Some((k, _)) = line.split_once(':') {
+                let k_trim = k.trim();
+                if k_trim.eq_ignore_ascii_case("proxy-connection")
+                    || k_trim.eq_ignore_ascii_case("proxy-authorization")
+                    || k_trim.eq_ignore_ascii_case("connection")
+                {
+                    continue;
+                }
+                if k_trim.eq_ignore_ascii_case("host") {
+                    has_host = true;
+                }
+            }
+            rebuilt.push_str(line);
+            rebuilt.push_str("\r\n");
+        }
+        if !has_host {
+            if port == 80 {
+                rebuilt.push_str(&format!("Host: {}\r\n", host));
+            } else {
+                rebuilt.push_str(&format!("Host: {}:{}\r\n", host, port));
+            }
+        }
+        rebuilt.push_str("Connection: close\r\n\r\n");
+
+        remote.write_all(rebuilt.as_bytes()).await?;
+        if !leftover_body.is_empty() {
+            remote.write_all(leftover_body).await?;
+        }
+
+        ctx.stats.tcp_active.fetch_add(1, Ordering::Relaxed);
+        ctx.stats.tcp_total.fetch_add(1, Ordering::Relaxed);
+        let res = relay_bidirectional_tcp(ctx.clone(), stream, remote, &mut shutdown_rx).await;
+        ctx.stats.tcp_active.fetch_sub(1, Ordering::Relaxed);
+        res
     }
+}
+
+fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {
+    buf.windows(4).position(|w| w == b"\r\n\r\n")
+}
+
+fn split_host_port(authority: &str, default_port: u16) -> Option<(String, u16)> {
+    let trimmed = authority.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some((h, p_str)) = trimmed.rsplit_once(':') {
+        if let Ok(port) = p_str.parse::<u16>() {
+            let host = h.trim_matches(|c| c == '[' || c == ']').to_string();
+            return (!host.is_empty()).then_some((host, port));
+        }
+    }
+    Some((
+        trimmed.trim_matches(|c| c == '[' || c == ']').to_string(),
+        default_port,
+    ))
+}
+
+fn parse_plain_http_target(target: &str, host_header: Option<&str>) -> Option<(String, u16, String)> {
+    if let Some(rest) = target
+        .strip_prefix("http://")
+        .or_else(|| target.strip_prefix("HTTP://"))
+    {
+        let (authority, path) = match rest.find('/') {
+            Some(idx) => (&rest[..idx], &rest[idx..]),
+            None => (rest, "/"),
+        };
+        let (host, port) = split_host_port(authority, 80)?;
+        return Some((host, port, path.to_string()));
+    }
+    if target.starts_with('/') {
+        let authority = host_header?;
+        let (host, port) = split_host_port(authority, 80)?;
+        return Some((host, port, target.to_string()));
+    }
+    None
 }
