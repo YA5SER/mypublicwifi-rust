@@ -36,8 +36,8 @@ object NetworkInspector {
             val caps = cm.getNetworkCapabilities(net) ?: continue
             if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
             val lp = cm.getLinkProperties(net) ?: continue
-            val iface = lp.interfaceName.orEmpty()
-            if (iface.contains("p2p", ignoreCase = true) || iface.contains("ap", ignoreCase = true)) {
+            val iface = lp.interfaceName.orEmpty().lowercase()
+            if (iface.contains("p2p") || iface.startsWith("ap") || iface.startsWith("swlan")) {
                 continue
             }
 

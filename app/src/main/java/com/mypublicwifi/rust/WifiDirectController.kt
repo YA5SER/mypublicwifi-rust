@@ -5,22 +5,33 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.net.wifi.p2p.WifiP2pConfig
 import android.net.wifi.p2p.WifiP2pManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Creates a Non-Root Wi-Fi Direct Autonomous Group Owner (SoftAP compatible with standard Wi-Fi!).
- * Phone 2 connects to the generated `DIRECT-xx-...` SSID and Password directly from normal Wi-Fi Settings.
+ * Non-Root Wi-Fi Direct Autonomous Group Owner with custom SSID/Password (Android 10+)
+ * and automatic self-healing watchdog recovery if OEM power savers tear down the P2P group.
  */
-class WifiDirectController(private val context: Context) {
-
+class WifiDirectController(
+    private val context: Context,
+    private val onGroupUpdated: (() -> Unit)? = null
+) {
     private val manager: WifiP2pManager? =
         context.getSystemService(Context.WIFI_P2P_SERVICE) as? WifiP2pManager
     private var channel: WifiP2pManager.Channel? = null
     private var receiverRegistered = false
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val isCreating = AtomicBoolean(false)
+
+    @Volatile
+    private var desiredSsid: String = "MyPublicWiFi"
+
+    @Volatile
+    private var desiredPass: String = "12345678"
 
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -33,70 +44,150 @@ class WifiDirectController(private val context: Context) {
         }
     }
 
+    private fun ensureChannel(): WifiP2pManager.Channel? {
+        val mgr = manager ?: return null
+        if (channel == null) {
+            channel = mgr.initialize(context, Looper.getMainLooper()) {
+                // System disconnected P2P channel -> reset so next call re-initializes cleanly
+                channel = null
+            }
+        }
+        return channel
+    }
+
     @SuppressLint("MissingPermission")
-    fun startGroup() {
+    fun startGroup(customSsidInput: String, customPassInput: String) {
+        desiredSsid = customSsidInput
+        desiredPass = customPassInput
+
         val mgr = manager
         if (mgr == null) {
             updateDirectState {
-                it.copy(active = false, statusMessage = "جهازك لا يدعم Wi-Fi Direct")
+                it.copy(active = false, statusMessage = "الجهاز لا يدعم Wi-Fi Direct")
             }
             return
         }
 
-        if (channel == null) {
-            channel = mgr.initialize(context, Looper.getMainLooper(), null)
-        }
-        val ch = channel ?: return
-
+        val ch = ensureChannel() ?: return
         registerReceiverIfNeeded()
-        updateDirectState { it.copy(statusMessage = "جاري إنشاء نقطة بث Wi-Fi Direct...") }
+        isCreating.set(true)
+        updateDirectState { it.copy(statusMessage = "جاري تشغيل البث...") }
 
-        // Clean up any stale P2P group first, then create a fresh autonomous Group Owner
         mgr.requestGroupInfo(ch) { existingGroup ->
             if (existingGroup != null) {
                 mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
-                        mainHandler.postDelayed({ createGroupInternal(mgr, ch) }, 350)
+                        mainHandler.postDelayed({ createGroupInternal(mgr, ch, allowLegacyFallback = true) }, 350)
                     }
 
                     override fun onFailure(reason: Int) {
-                        createGroupInternal(mgr, ch)
+                        createGroupInternal(mgr, ch, allowLegacyFallback = true)
                     }
                 })
             } else {
-                createGroupInternal(mgr, ch)
+                createGroupInternal(mgr, ch, allowLegacyFallback = true)
+            }
+        }
+    }
+
+    /**
+     * Watchdog check called every 10s while Host is active. If OEM Doze/sleep tore down the
+     * Wi-Fi Direct group, automatically recreates it with the saved SSID & Password.
+     */
+    @SuppressLint("MissingPermission")
+    fun ensureGroupAlive(customSsidInput: String, customPassInput: String) {
+        if (isCreating.get()) return
+        desiredSsid = customSsidInput
+        desiredPass = customPassInput
+        val mgr = manager ?: return
+        val ch = ensureChannel() ?: return
+
+        mgr.requestGroupInfo(ch) { group ->
+            if (group != null && group.isGroupOwner) {
+                updateFromGroup(group)
+            } else if (!isCreating.get()) {
+                isCreating.set(true)
+                createGroupInternal(mgr, ch, allowLegacyFallback = true)
             }
         }
     }
 
     @SuppressLint("MissingPermission")
-    private fun createGroupInternal(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+    private fun createGroupInternal(
+        mgr: WifiP2pManager,
+        ch: WifiP2pManager.Channel,
+        allowLegacyFallback: Boolean
+    ) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val normalizedSsid = HostPrefs.normalizeDirectSsid(desiredSsid)
+            val safePass = HostPrefs.sanitizePassword(desiredPass)
+            try {
+                val cfg = WifiP2pConfig.Builder()
+                    .setNetworkName(normalizedSsid)
+                    .setPassphrase(safePass)
+                    .enablePersistentMode(false)
+                    .build()
+
+                mgr.createGroup(ch, cfg, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {
+                        isCreating.set(false)
+                        updateDirectState {
+                            it.copy(active = true, statusMessage = "البث نشط، جاري التجهيز...")
+                        }
+                        pollGroupDetailsWithRetry(retriesLeft = 8)
+                    }
+
+                    override fun onFailure(reason: Int) {
+                        if (allowLegacyFallback) {
+                            createLegacyGroup(mgr, ch)
+                        } else {
+                            handleCreateFailure(reason)
+                        }
+                    }
+                })
+                return
+            } catch (_: Throwable) {
+                // Fall back to default system-named P2P group if device rejects custom config
+            }
+        }
+        createLegacyGroup(mgr, ch)
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun createLegacyGroup(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
         mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
+                isCreating.set(false)
                 updateDirectState {
-                    it.copy(active = true, statusMessage = "تم تشغيل البث، جاري قراءة الاسم وكلمة المرور...")
+                    it.copy(active = true, statusMessage = "البث نشط، جاري التجهيز...")
                 }
                 pollGroupDetailsWithRetry(retriesLeft = 8)
             }
 
             override fun onFailure(reason: Int) {
-                val reasonStr = when (reason) {
-                    WifiP2pManager.P2P_UNSUPPORTED -> "غير مدعوم (P2P_UNSUPPORTED)"
-                    WifiP2pManager.BUSY -> "مشغول — أطفئ نقطة اتصال النظام أو أعد تفعيل الواي فاي (BUSY)"
-                    WifiP2pManager.ERROR -> "خطأ داخلي في شريحة الواي فاي (ERROR)"
-                    else -> "رمز الخطأ: $reason"
-                }
-                updateDirectState {
-                    it.copy(active = false, statusMessage = "تعذّر إنشاء Wi-Fi Direct: $reasonStr")
-                }
+                handleCreateFailure(reason)
             }
         })
+    }
+
+    private fun handleCreateFailure(reason: Int) {
+        isCreating.set(false)
+        val reasonStr = when (reason) {
+            WifiP2pManager.P2P_UNSUPPORTED -> "غير مدعوم"
+            WifiP2pManager.BUSY -> "الشريحة مشغولة — أطفئ نقطة النظام أو أعد فتح الواي فاي"
+            WifiP2pManager.ERROR -> "خطأ داخلي في الواي فاي"
+            else -> "رمز $reason"
+        }
+        updateDirectState {
+            it.copy(active = false, statusMessage = "تعذّر البث: $reasonStr")
+        }
+        onGroupUpdated?.invoke()
     }
 
     private fun pollGroupDetailsWithRetry(retriesLeft: Int) {
         queryGroupDetails { hasSsid ->
             if (!hasSsid && retriesLeft > 0) {
-                mainHandler.postDelayed({ pollGroupDetailsWithRetry(retriesLeft - 1) }, 500)
+                mainHandler.postDelayed({ pollGroupDetailsWithRetry(retriesLeft - 1) }, 450)
             }
         }
     }
@@ -104,33 +195,40 @@ class WifiDirectController(private val context: Context) {
     @SuppressLint("MissingPermission")
     fun queryGroupDetails(onDone: ((Boolean) -> Unit)? = null) {
         val mgr = manager ?: return
-        val ch = channel ?: return
+        val ch = ensureChannel() ?: return
         mgr.requestGroupInfo(ch) { group ->
             if (group != null && group.isGroupOwner) {
-                val ssid = group.networkName.orEmpty()
-                val pass = group.passphrase.orEmpty()
-                val ip = NetworkInspector.detectLocalHotspotInterfaceIp()
-                val clients = group.clientList?.size ?: 0
-                updateDirectState {
-                    it.copy(
-                        active = true,
-                        ssid = ssid,
-                        passphrase = pass,
-                        ownerIp = ip,
-                        p2pClientsCount = clients,
-                        statusMessage = if (ssid.isNotBlank()) "نقطة البث جاهزة للاتصال" else "بانتظار بيانات الشبكة..."
-                    )
-                }
-                RustBridge.updateAppState { s -> s.copy(hotspotLanIp = ip) }
-                onDone?.invoke(ssid.isNotBlank())
+                val hasSsid = updateFromGroup(group)
+                onDone?.invoke(hasSsid)
             } else {
                 onDone?.invoke(false)
             }
         }
     }
 
+    private fun updateFromGroup(group: android.net.wifi.p2p.WifiP2pGroup): Boolean {
+        val ssid = group.networkName.orEmpty()
+        val pass = group.passphrase.orEmpty()
+        val ip = NetworkInspector.detectLocalHotspotInterfaceIp()
+        val clients = group.clientList?.size ?: 0
+        updateDirectState {
+            it.copy(
+                active = true,
+                ssid = ssid,
+                passphrase = pass,
+                ownerIp = ip,
+                p2pClientsCount = clients,
+                statusMessage = if (ssid.isNotBlank()) "جاهز للاتصال" else "بانتظار الشبكة..."
+            )
+        }
+        RustBridge.updateAppState { s -> s.copy(hotspotLanIp = ip) }
+        onGroupUpdated?.invoke()
+        return ssid.isNotBlank()
+    }
+
     @SuppressLint("MissingPermission")
     fun stopGroup() {
+        isCreating.set(false)
         unregisterReceiverIfNeeded()
         val mgr = manager
         val ch = channel
@@ -143,6 +241,7 @@ class WifiDirectController(private val context: Context) {
         updateDirectState {
             WifiDirectState(active = false, statusMessage = "متوقف")
         }
+        onGroupUpdated?.invoke()
     }
 
     private fun registerReceiverIfNeeded() {
