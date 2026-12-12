@@ -1,33 +1,34 @@
 use crate::ip_packet::{
-    build_ipv4_udp_packet, inspect_ipv4_protocol, parse_ipv4_udp, try_build_icmp_echo_reply,
-    IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
+    build_ipv4_udp_packets_mtu_safe, inspect_ipv4_protocol, parse_ipv4_udp,
+    try_build_icmp_echo_reply, IPPROTO_ICMP, IPPROTO_TCP, IPPROTO_UDP,
 };
-use crate::net_bind::{bind_protected_udp, connect_protected_tcp, SocketProtector};
+use crate::net_bind::{
+    bind_protected_udp, connect_protected_tcp_with_retry, SocketProtector,
+};
 use crate::protocol::{
     read_udp_frame_over_tcp, write_tcp_connect_req, write_udp_frame_over_tcp,
-    write_udp_over_tcp_init, UdpTunnelFrame, STATUS_OK, UDP_FRAME_DATA, UDP_FRAME_PONG,
+    write_udp_over_tcp_init, write_udp_ping_over_tcp, UdpTunnelFrame, STATUS_OK, UDP_FRAME_DATA,
+    UDP_FRAME_PONG,
 };
 use crate::stats::EngineStats;
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{Device, DeviceCapabilities, Medium, RxToken, TxToken};
 use smoltcp::socket::tcp;
-use smoltcp::time::Instant as SmolInstant;
+use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
 use smoltcp::wire::{HardwareAddress, IpAddress, IpCidr, Ipv4Address};
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{mpsc, watch, Notify};
 
 #[derive(Debug, Clone)]
 pub struct ClientConfig {
-    pub host_ip: Ipv4Addr,
     pub host_tcp_port: u16,
     pub host_udp_port: u16,
-    pub wifi_net_handle: u64,
     pub virtual_client_ip: Ipv4Addr,
     pub mtu: usize,
 }
@@ -35,12 +36,46 @@ pub struct ClientConfig {
 impl Default for ClientConfig {
     fn default() -> Self {
         Self {
-            host_ip: Ipv4Addr::new(192, 168, 49, 1),
             host_tcp_port: crate::protocol::DEFAULT_TCP_TUNNEL_PORT,
             host_udp_port: crate::protocol::DEFAULT_UDP_TUNNEL_PORT,
-            wifi_net_handle: 0,
             virtual_client_ip: Ipv4Addr::new(10, 88, 0, 2),
-            mtu: 1380,
+            mtu: 1500,
+        }
+    }
+}
+
+/// Live client-side Wi-Fi handle & Host gateway IP updated dynamically when Wi-Fi reconnects.
+pub struct LiveClientNet {
+    pub wifi_net_handle: AtomicU64,
+    host_ip: RwLock<Ipv4Addr>,
+}
+
+impl LiveClientNet {
+    pub fn new(wifi_net_handle: u64, host_ip: Ipv4Addr) -> Self {
+        Self {
+            wifi_net_handle: AtomicU64::new(wifi_net_handle),
+            host_ip: RwLock::new(host_ip),
+        }
+    }
+
+    pub fn handle(&self) -> u64 {
+        self.wifi_net_handle.load(Ordering::Relaxed)
+    }
+
+    pub fn host_ip(&self) -> Ipv4Addr {
+        self.host_ip
+            .read()
+            .map(|g| *g)
+            .unwrap_or(Ipv4Addr::new(192, 168, 49, 1))
+    }
+
+    pub fn update(&self, wifi_net_handle: u64, host_ip: Option<Ipv4Addr>) {
+        self.wifi_net_handle
+            .store(wifi_net_handle, Ordering::Relaxed);
+        if let Some(ip) = host_ip {
+            if let Ok(mut guard) = self.host_ip.write() {
+                *guard = ip;
+            }
         }
     }
 }
@@ -59,8 +94,8 @@ impl VirtualTunDevice {
     fn new(mtu: usize) -> Self {
         Self {
             mtu,
-            rx_queue: VecDeque::with_capacity(256),
-            tx_queue: VecDeque::with_capacity(256),
+            rx_queue: VecDeque::with_capacity(512),
+            tx_queue: VecDeque::with_capacity(512),
         }
     }
 }
@@ -139,11 +174,11 @@ struct ActiveTcpBridge {
 pub fn run_client_on_tun_fd(
     tun_fd: i32,
     cfg: ClientConfig,
+    live_net: Arc<LiveClientNet>,
     protector: Arc<dyn SocketProtector>,
     stats: Arc<EngineStats>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    // Duplicate the FD for independent concurrent reader & writer threads
     let read_fd = unsafe { libc::dup(tun_fd) };
     if read_fd < 0 {
         return Err(io::Error::last_os_error());
@@ -154,7 +189,6 @@ pub fn run_client_on_tun_fd(
         return Err(io::Error::last_os_error());
     }
 
-    // Ensure non-blocking mode on read_fd for clean poll() shutdown
     unsafe {
         let flags = libc::fcntl(read_fd, libc::F_GETFL, 0);
         if flags >= 0 {
@@ -165,12 +199,12 @@ pub fn run_client_on_tun_fd(
     let (tun_in_tx, tun_in_rx) = mpsc::channel::<Vec<u8>>(1024);
     let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(1024);
 
-    // Spawn dedicated TUN Reader OS thread
+    // Spawn dedicated TUN Reader OS thread (64KB buffer prevents large MTU truncation)
     let read_shutdown = shutdown_rx.clone();
     std::thread::Builder::new()
         .name("mpw-tun-reader".into())
         .spawn(move || {
-            let mut buf = vec![0u8; 4096];
+            let mut buf = vec![0u8; 65536];
             while !*read_shutdown.borrow() {
                 let mut pfd = libc::pollfd {
                     fd: read_fd,
@@ -227,6 +261,7 @@ pub fn run_client_on_tun_fd(
 
     rt.block_on(run_client_packet_engine(
         cfg,
+        live_net,
         protector,
         stats,
         tun_in_rx,
@@ -236,11 +271,12 @@ pub fn run_client_on_tun_fd(
 }
 
 /// Core async Client Packet Engine:
-/// - Multiplexes TCP via `smoltcp` (`Medium::Ip`, `any_ip = true`) over Host TCP `:9050`
-/// - Relays all UDP (WhatsApp/Telegram VoIP STUN/TURN/RTP, QUIC, & DNS) via Fast-Path Wi-Fi UDP `:9051`
-///   with instant automatic fallback to TCP-framed UDP (`:9050`) so zero packets are ever lost.
+/// - Multiplexes TCP via `smoltcp` (`Medium::Ip`, `any_ip = true`, 256KB windows) over Host TCP `:9050`
+/// - Relays all UDP (WhatsApp/Telegram VoIP STUN/TURN/RTP, Google QUIC, DNS) via self-healing
+///   Fast-Path Wi-Fi UDP `:9051` + self-healing TCP-framed UDP fallback (`:9050`).
 pub async fn run_client_packet_engine(
     cfg: ClientConfig,
+    live_net: Arc<LiveClientNet>,
     protector: Arc<dyn SocketProtector>,
     stats: Arc<EngineStats>,
     mut tun_in_rx: mpsc::Receiver<Vec<u8>>,
@@ -249,65 +285,100 @@ pub async fn run_client_packet_engine(
 ) -> io::Result<()> {
     stats.reset_counters();
     stats.client_running.store(true, Ordering::Relaxed);
+    let initial_host_ip = live_net.host_ip();
     stats.log(format!(
-        "بدء محرك العميل Rust -> المضيف {}:{} / UDP:{}",
-        cfg.host_ip, cfg.host_tcp_port, cfg.host_udp_port
+        "بدء محرك العميل Rust -> المضيف {}:{} / UDP:{} (MTU {})",
+        initial_host_ip, cfg.host_tcp_port, cfg.host_udp_port, cfg.mtu
     ));
 
-    let host_udp_target = SocketAddr::V4(SocketAddrV4::new(cfg.host_ip, cfg.host_udp_port));
-    let host_tcp_target = SocketAddr::V4(SocketAddrV4::new(cfg.host_ip, cfg.host_tcp_port));
-
-    // 1. Bind protected Fast-Path Wi-Fi UDP socket to Host :9051
-    let direct_udp_sock = Arc::new(bind_protected_udp(
+    // 1. Bind protected Fast-Path Wi-Fi UDP socket wrapped in RwLock for dynamic handle rebinding
+    let initial_handle = live_net.handle();
+    let initial_udp_sock = Arc::new(bind_protected_udp(
         SocketAddr::from(([0, 0, 0, 0], 0)),
-        cfg.wifi_net_handle,
+        initial_handle,
         Some(&protector),
     )?);
+    let shared_udp_sock = Arc::new(RwLock::new(initial_udp_sock.clone()));
 
-    // Send immediate UDP PING probe to verify direct Wi-Fi UDP reachability
-    let initial_ping = UdpTunnelFrame::encode_ping(1);
-    let _ = direct_udp_sock.send_to(&initial_ping, host_udp_target).await;
+    let initial_udp_target = SocketAddr::V4(SocketAddrV4::new(initial_host_ip, cfg.host_udp_port));
+    let _ = initial_udp_sock
+        .send_to(&UdpTunnelFrame::encode_ping(1), initial_udp_target)
+        .await;
 
-    // 2. Spawn TCP-framed UDP fallback channel so even t=0ms DNS packets succeed if UDP :9051 hasn't PONGed yet
+    // 2. Channels for TCP-framed UDP fallback & inbound UDP packets
     let (tcp_udp_tx, mut tcp_udp_rx) = mpsc::channel::<(u16, Ipv4Addr, u16, Vec<u8>)>(512);
     let (inbound_udp_tx, mut inbound_udp_rx) = mpsc::channel::<UdpTunnelFrame>(1024);
 
-    // Fast-Path UDP Receiver & Keepalive task
-    let udp_rx_sock = direct_udp_sock.clone();
+    // Self-Healing Fast-Path UDP Receiver & Keepalive task (rebinds automatically if handle changes or PONG times out)
     let udp_in_tx = inbound_udp_tx.clone();
     let udp_stats = stats.clone();
+    let udp_live_net = live_net.clone();
+    let udp_protector = protector.clone();
+    let shared_udp_for_task = shared_udp_sock.clone();
+    let host_udp_port = cfg.host_udp_port;
     let mut udp_shutdown = shutdown_rx.clone();
-    let last_pong_ms = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let boot_instant = Instant::now();
-    let last_pong_clone = last_pong_ms.clone();
 
     let fast_udp_task = tokio::spawn(async move {
-        let mut buf = vec![0u8; 4096];
-        let mut ping_interval = tokio::time::interval(Duration::from_secs(4));
+        let mut buf = vec![0u8; 65536];
+        let mut ping_interval = tokio::time::interval(Duration::from_secs(3));
         let mut nonce: u16 = 2;
+        let mut bound_handle = initial_handle;
+        let mut rx_sock = initial_udp_sock;
+        let mut last_pong_ms: u64 = 0;
+        let mut last_rebind_ms: u64 = 0;
+
         loop {
             tokio::select! {
                 _ = udp_shutdown.changed() => {
                     if *udp_shutdown.borrow() { break; }
                 }
                 _ = ping_interval.tick() => {
+                    let current_handle = udp_live_net.handle();
+                    let current_target = SocketAddr::V4(SocketAddrV4::new(udp_live_net.host_ip(), host_udp_port));
+                    let now_ms = boot_instant.elapsed().as_millis() as u64;
+                    let stale = if last_pong_ms > 0 {
+                        now_ms.saturating_sub(last_pong_ms) > 7_000
+                    } else {
+                        now_ms > 8_000
+                    };
+
+                    if current_handle != bound_handle
+                        || (stale && now_ms.saturating_sub(last_rebind_ms) > 6_000)
+                    {
+                        if let Ok(new_sock) = bind_protected_udp(
+                            SocketAddr::from(([0, 0, 0, 0], 0)),
+                            current_handle,
+                            Some(&udp_protector),
+                        ) {
+                            let arc_new = Arc::new(new_sock);
+                            if let Ok(mut g) = shared_udp_for_task.write() {
+                                *g = arc_new.clone();
+                            }
+                            rx_sock = arc_new;
+                            bound_handle = current_handle;
+                            last_rebind_ms = now_ms;
+                            if stale {
+                                udp_stats.udp_fast_path_ready.store(false, Ordering::Relaxed);
+                                udp_stats.log("إعادة تهيئة مسار UDP بعد خمول الشبكة...");
+                            }
+                        }
+                    }
+
                     let ping = UdpTunnelFrame::encode_ping(nonce);
                     nonce = nonce.wrapping_add(1);
-                    let _ = udp_rx_sock.send_to(&ping, host_udp_target).await;
-                    let now_ms = boot_instant.elapsed().as_millis() as u64;
-                    let pong_ms = last_pong_clone.load(Ordering::Relaxed);
-                    if pong_ms > 0 && now_ms.saturating_sub(pong_ms) > 12_000 {
-                        udp_stats.udp_fast_path_ready.store(false, Ordering::Relaxed);
-                    }
+                    let _ = rx_sock.send_to(&ping, current_target).await;
                 }
-                res = udp_rx_sock.recv_from(&mut buf) => {
-                    let Ok((n, _)) = res else { continue; };
+                res = rx_sock.recv_from(&mut buf) => {
+                    let Ok((n, _)) = res else {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    };
                     let Some(frame) = UdpTunnelFrame::decode(&buf[..n]) else { continue; };
                     if frame.frame_type == UDP_FRAME_PONG {
-                        let now_ms = boot_instant.elapsed().as_millis() as u64;
-                        last_pong_clone.store(now_ms.max(1), Ordering::Relaxed);
+                        last_pong_ms = (boot_instant.elapsed().as_millis() as u64).max(1);
                         if !udp_stats.udp_fast_path_ready.swap(true, Ordering::Relaxed) {
-                            udp_stats.log("مسار UDP المباشر جاهز (مثالي لمكالمات واتساب وتليجرام)");
+                            udp_stats.log("مسار UDP المباشر جاهز (مكالمات وتحميل سريع)");
                         }
                     } else if frame.frame_type == UDP_FRAME_DATA {
                         let _ = udp_in_tx.try_send(frame);
@@ -317,31 +388,34 @@ pub async fn run_client_packet_engine(
         }
     });
 
-    // TCP-Framed UDP Fallback Maintainer Task
+    // Self-Healing TCP-Framed UDP Fallback Maintainer Task
     let fb_protector = protector.clone();
     let fb_in_tx = inbound_udp_tx;
+    let fb_live_net = live_net.clone();
+    let fb_tcp_port = cfg.host_tcp_port;
     let mut fb_shutdown = shutdown_rx.clone();
-    let fb_net_handle = cfg.wifi_net_handle;
     let fallback_udp_task = tokio::spawn(async move {
         while !*fb_shutdown.borrow() {
-            let Ok(mut stream) = connect_protected_tcp(
-                host_tcp_target,
-                fb_net_handle,
+            let target = SocketAddr::V4(SocketAddrV4::new(fb_live_net.host_ip(), fb_tcp_port));
+            let Ok(mut stream) = connect_protected_tcp_with_retry(
+                target,
+                &fb_live_net.wifi_net_handle,
                 Some(&fb_protector),
-                Duration::from_secs(6),
+                Duration::from_secs(4),
+                1,
             )
             .await
             else {
-                tokio::time::sleep(Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_millis(900)).await;
                 continue;
             };
             if write_udp_over_tcp_init(&mut stream).await.is_err() {
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                tokio::time::sleep(Duration::from_millis(700)).await;
                 continue;
             }
             let (mut r, mut w) = stream.into_split();
             let tx_clone = fb_in_tx.clone();
-            let reader_handle = tokio::spawn(async move {
+            let mut reader_handle = tokio::spawn(async move {
                 while let Ok(frame) = read_udp_frame_over_tcp(&mut r).await {
                     if frame.frame_type == UDP_FRAME_DATA {
                         let _ = tx_clone.send(frame).await;
@@ -349,11 +423,25 @@ pub async fn run_client_packet_engine(
                 }
             });
 
+            let mut ping_tick = tokio::time::interval(Duration::from_secs(8));
+            ping_tick.tick().await;
+            let mut fb_nonce: u16 = 1;
+
             loop {
                 tokio::select! {
                     _ = fb_shutdown.changed() => {
                         reader_handle.abort();
                         return;
+                    }
+                    _ = &mut reader_handle => {
+                        // Stream closed by host or network drop -> break and reconnect cleanly
+                        break;
+                    }
+                    _ = ping_tick.tick() => {
+                        if write_udp_ping_over_tcp(&mut w, fb_nonce).await.is_err() {
+                            break;
+                        }
+                        fb_nonce = fb_nonce.wrapping_add(1);
                     }
                     item = tcp_udp_rx.recv() => {
                         let Some((sport, dst_ip, dport, payload)) = item else {
@@ -367,10 +455,11 @@ pub async fn run_client_packet_engine(
                 }
             }
             reader_handle.abort();
+            tokio::time::sleep(Duration::from_millis(400)).await;
         }
     });
 
-    // 3. Setup smoltcp AnyIP User-Space TCP Stack
+    // 3. Setup smoltcp AnyIP User-Space TCP Stack (MTU 1500, 256KB per-socket buffers)
     let mut device = VirtualTunDevice::new(cfg.mtu);
     let mut iface = Interface::new(
         Config::new(HardwareAddress::Ip),
@@ -392,15 +481,14 @@ pub async fn run_client_packet_engine(
     let bridge_wakeup = Arc::new(Notify::new());
 
     let mut observed_client_ip = cfg.virtual_client_ip;
-    let mut poll_tick = tokio::time::interval(Duration::from_millis(15));
+    let mut poll_tick = tokio::time::interval(Duration::from_millis(12));
 
     loop {
-        // Determine optimal smoltcp timer delay
         let now_smol = smol_now(boot_instant);
         let poll_delay = iface
             .poll_delay(now_smol, &sockets)
-            .map(|d| Duration::from_micros(d.total_micros() as u64).min(Duration::from_millis(20)))
-            .unwrap_or(Duration::from_millis(20));
+            .map(|d| Duration::from_micros(d.total_micros() as u64).min(Duration::from_millis(15)))
+            .unwrap_or(Duration::from_millis(15));
 
         tokio::select! {
             _ = shutdown_rx.changed() => {
@@ -419,9 +507,9 @@ pub async fn run_client_packet_engine(
                     &pkt,
                     &mut observed_client_ip,
                     &cfg,
+                    &live_net,
                     &stats,
-                    &direct_udp_sock,
-                    host_udp_target,
+                    &shared_udp_sock,
                     &tcp_udp_tx,
                     &tun_out_tx,
                     &mut device,
@@ -434,16 +522,11 @@ pub async fn run_client_packet_engine(
             // Inbound UDP reply frame from Host (:9051 direct or :9050 fallback)
             maybe_udp = inbound_udp_rx.recv() => {
                 if let Some(frame) = maybe_udp {
-                    stats.udp_packets_rx.fetch_add(1, Ordering::Relaxed);
-                    stats.bytes_down.fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
-                    let ip_pkt = build_ipv4_udp_packet(
-                        frame.peer_ip,
-                        frame.peer_port,
-                        observed_client_ip,
-                        frame.client_src_port,
-                        &frame.payload,
-                    );
-                    let _ = tun_out_tx.send(ip_pkt).await;
+                    emit_inbound_udp_to_tun(frame, observed_client_ip, cfg.mtu, &stats, &tun_out_tx).await;
+                    for _ in 0..32 {
+                        let Ok(extra) = inbound_udp_rx.try_recv() else { break; };
+                        emit_inbound_udp_to_tun(extra, observed_client_ip, cfg.mtu, &stats, &tun_out_tx).await;
+                    }
                 }
             }
         }
@@ -451,8 +534,8 @@ pub async fn run_client_packet_engine(
         // Poll smoltcp state machine & promote any newly SYN-matched listeners immediately
         promote_and_poll_smoltcp(
             boot_instant,
-            host_tcp_target,
-            cfg.wifi_net_handle,
+            cfg.host_tcp_port,
+            &live_net,
             &protector,
             &stats,
             &bridge_wakeup,
@@ -464,17 +547,17 @@ pub async fn run_client_packet_engine(
             &mut active_bridges,
         );
 
-        // Drain up to 32 additional queued TUN packets for burst throughput, polling after each TCP SYN
-        for _ in 0..32 {
+        // Drain up to 48 additional queued TUN packets for burst throughput, polling after each TCP SYN
+        for _ in 0..48 {
             let Ok(pkt) = tun_in_rx.try_recv() else { break };
             let was_syn = is_ipv4_tcp_syn(&pkt);
             process_outbound_tun_packet(
                 &pkt,
                 &mut observed_client_ip,
                 &cfg,
+                &live_net,
                 &stats,
-                &direct_udp_sock,
-                host_udp_target,
+                &shared_udp_sock,
                 &tcp_udp_tx,
                 &tun_out_tx,
                 &mut device,
@@ -486,8 +569,8 @@ pub async fn run_client_packet_engine(
             if was_syn {
                 promote_and_poll_smoltcp(
                     boot_instant,
-                    host_tcp_target,
-                    cfg.wifi_net_handle,
+                    cfg.host_tcp_port,
+                    &live_net,
                     &protector,
                     &stats,
                     &bridge_wakeup,
@@ -508,8 +591,8 @@ pub async fn run_client_packet_engine(
         for (&handle, bridge) in active_bridges.iter_mut() {
             let sock = sockets.get_mut::<tcp::Socket>(handle);
 
-            // 1. Drain events arriving from Host TCP stream
-            while bridge.pending_down.len() < 65536 {
+            // 1. Drain events arriving from Host TCP stream (256KB window)
+            while bridge.pending_down.len() < 262_144 {
                 match bridge.from_remote_rx.try_recv() {
                     Ok(RemoteTcpEvent::Data(chunk)) => {
                         bridge.last_activity = now_inst;
@@ -537,17 +620,25 @@ pub async fn run_client_packet_engine(
                 continue;
             }
 
-            // 2. Write buffered download bytes into smoltcp TX window -> tun0
-            if !bridge.pending_down.is_empty() && sock.can_send() {
+            let had_backpressure = bridge.pending_down.len() >= 262_144;
+
+            // 2. Write buffered download bytes into smoltcp TX window -> tun0 (handles VecDeque wrap-around)
+            while !bridge.pending_down.is_empty() && sock.can_send() {
                 let (slice_a, _) = bridge.pending_down.as_slices();
-                if !slice_a.is_empty() {
-                    if let Ok(sent) = sock.send_slice(slice_a) {
-                        if sent > 0 {
-                            bridge.pending_down.drain(..sent);
-                            bridge.last_activity = now_inst;
-                        }
-                    }
+                if slice_a.is_empty() {
+                    break;
                 }
+                match sock.send_slice(slice_a) {
+                    Ok(sent) if sent > 0 => {
+                        bridge.pending_down.drain(..sent);
+                        bridge.last_activity = now_inst;
+                    }
+                    _ => break,
+                }
+            }
+
+            if had_backpressure && bridge.pending_down.len() < 262_144 {
+                bridge_wakeup.notify_one();
             }
 
             // If remote closed and all download bytes were queued into smoltcp, send FIN to tun0
@@ -560,16 +651,15 @@ pub async fn run_client_packet_engine(
                 }
             }
 
-            // 3. Read upload bytes from smoltcp RX buffer -> Host TCP stream (respecting channel capacity!)
+            // 3. Read upload bytes from smoltcp RX buffer -> Host TCP stream (respecting channel capacity)
             while sock.can_recv() {
                 let Some(ref tx) = bridge.to_remote_tx else {
                     break;
                 };
                 let Ok(permit) = tx.try_reserve() else {
-                    // Host upload channel full -> leave bytes in smoltcp RX buffer so TCP rwnd throttles cleanly!
                     break;
                 };
-                let mut tmp = vec![0u8; 16384];
+                let mut tmp = vec![0u8; 32768];
                 match sock.recv_slice(&mut tmp) {
                     Ok(n) if n > 0 => {
                         tmp.truncate(n);
@@ -581,19 +671,19 @@ pub async fn run_client_packet_engine(
                 }
             }
 
-            // Detect client half-close (FIN from tun0 -> CloseWait / LastAck / TimeWait / FinWait2)
+            // Detect client half-close (FIN from tun0)
             if !bridge.local_eof_sent && !sock.may_recv() {
                 if !matches!(sock.state(), tcp::State::SynReceived | tcp::State::Listen) {
                     bridge.local_eof_sent = true;
-                    bridge.to_remote_tx = None; // Drops sender -> triggers shutdown() on Host TCP write half
+                    bridge.to_remote_tx = None;
                 }
             }
 
-            // Reap finished or stale sockets
+            // Reap finished or long-idle (1h) sockets
             if sock.state() == tcp::State::Closed
                 || (sock.state() == tcp::State::TimeWait
                     && now_inst.duration_since(bridge.last_activity) > Duration::from_secs(5))
-                || now_inst.duration_since(bridge.last_activity) > Duration::from_secs(300)
+                || now_inst.duration_since(bridge.last_activity) > Duration::from_secs(3600)
             {
                 sock.abort();
                 closed_handles.push(handle);
@@ -626,14 +716,37 @@ pub async fn run_client_packet_engine(
     Ok(())
 }
 
+async fn emit_inbound_udp_to_tun(
+    frame: UdpTunnelFrame,
+    client_ip: Ipv4Addr,
+    mtu: usize,
+    stats: &Arc<EngineStats>,
+    tun_out_tx: &mpsc::Sender<Vec<u8>>,
+) {
+    stats.udp_packets_rx.fetch_add(1, Ordering::Relaxed);
+    stats
+        .bytes_down
+        .fetch_add(frame.payload.len() as u64, Ordering::Relaxed);
+    for ip_pkt in build_ipv4_udp_packets_mtu_safe(
+        frame.peer_ip,
+        frame.peer_port,
+        client_ip,
+        frame.client_src_port,
+        &frame.payload,
+        mtu,
+    ) {
+        let _ = tun_out_tx.send(ip_pkt).await;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn process_outbound_tun_packet(
     pkt: &[u8],
     observed_client_ip: &mut Ipv4Addr,
-    _cfg: &ClientConfig,
+    cfg: &ClientConfig,
+    live_net: &Arc<LiveClientNet>,
     stats: &Arc<EngineStats>,
-    direct_udp_sock: &Arc<tokio::net::UdpSocket>,
-    host_udp_target: SocketAddr,
+    shared_udp_sock: &Arc<RwLock<Arc<tokio::net::UdpSocket>>>,
     tcp_udp_tx: &mpsc::Sender<(u16, Ipv4Addr, u16, Vec<u8>)>,
     tun_out_tx: &mpsc::Sender<Vec<u8>>,
     device: &mut VirtualTunDevice,
@@ -672,8 +785,13 @@ async fn process_outbound_tun_packet(
                     udp_view.dst_port,
                     udp_view.payload,
                 );
-                if direct_udp_sock.send_to(&frame, host_udp_target).await.is_ok() {
-                    return;
+                let host_udp_target =
+                    SocketAddr::V4(SocketAddrV4::new(live_net.host_ip(), cfg.host_udp_port));
+                let sock_opt = shared_udp_sock.read().ok().map(|g| g.clone());
+                if let Some(sock) = sock_opt {
+                    if sock.send_to(&frame, host_udp_target).await.is_ok() {
+                        return;
+                    }
                 }
             }
             // Instant fallback to TCP-framed UDP before PONG or on transient Wi-Fi UDP error
@@ -698,11 +816,12 @@ async fn process_outbound_tun_packet(
             let is_syn_only = (flags & 0x12) == 0x02;
 
             if is_syn_only && !listeners_by_target.contains_key(&(dst_ip, dst_port)) {
-                let rx_buf = tcp::SocketBuffer::new(vec![0u8; 65536]);
-                let tx_buf = tcp::SocketBuffer::new(vec![0u8; 65536]);
+                let rx_buf = tcp::SocketBuffer::new(vec![0u8; 262_144]);
+                let tx_buf = tcp::SocketBuffer::new(vec![0u8; 262_144]);
                 let mut sock = tcp::Socket::new(rx_buf, tx_buf);
                 sock.set_nagle_enabled(false);
                 sock.set_ack_delay(None);
+                sock.set_keep_alive(Some(SmolDuration::from_secs(30)));
                 if sock
                     .listen((IpAddress::Ipv4(dst_ip), dst_port))
                     .is_ok()
@@ -724,23 +843,26 @@ async fn process_outbound_tun_packet(
 }
 
 fn spawn_host_tcp_bridge(
-    host_tcp_target: SocketAddr,
+    host_tcp_port: u16,
     dst_ip: Ipv4Addr,
     dst_port: u16,
-    wifi_net_handle: u64,
+    live_net: Arc<LiveClientNet>,
     protector: Arc<dyn SocketProtector>,
     stats: Arc<EngineStats>,
     wakeup: Arc<Notify>,
 ) -> ActiveTcpBridge {
-    let (to_remote_tx, mut to_remote_rx) = mpsc::channel::<Vec<u8>>(32);
-    let (from_remote_tx, from_remote_rx) = mpsc::channel::<RemoteTcpEvent>(32);
+    let (to_remote_tx, mut to_remote_rx) = mpsc::channel::<Vec<u8>>(64);
+    let (from_remote_tx, from_remote_rx) = mpsc::channel::<RemoteTcpEvent>(64);
 
     tokio::spawn(async move {
-        let mut stream = match connect_protected_tcp(
+        let host_tcp_target =
+            SocketAddr::V4(SocketAddrV4::new(live_net.host_ip(), host_tcp_port));
+        let mut stream = match connect_protected_tcp_with_retry(
             host_tcp_target,
-            wifi_net_handle,
+            &live_net.wifi_net_handle,
             Some(&protector),
-            Duration::from_secs(10),
+            Duration::from_secs(4),
+            1,
         )
         .await
         {
@@ -762,7 +884,7 @@ fn spawn_host_tcp_bridge(
         }
 
         let mut status = [0u8; 1];
-        if tokio::time::timeout(Duration::from_secs(12), stream.read_exact(&mut status))
+        if tokio::time::timeout(Duration::from_secs(22), stream.read_exact(&mut status))
             .await
             .is_err()
             || status[0] != STATUS_OK
@@ -782,7 +904,7 @@ fn spawn_host_tcp_bridge(
             let _ = w.shutdown().await;
         });
 
-        let mut buf = vec![0u8; 16384];
+        let mut buf = vec![0u8; 32768];
         loop {
             match r.read(&mut buf).await {
                 Ok(0) => {
@@ -815,7 +937,7 @@ fn spawn_host_tcp_bridge(
     ActiveTcpBridge {
         to_remote_tx: Some(to_remote_tx),
         from_remote_rx,
-        pending_down: VecDeque::with_capacity(32768),
+        pending_down: VecDeque::with_capacity(65536),
         remote_eof: false,
         remote_failed: false,
         local_eof_sent: false,
@@ -837,8 +959,8 @@ fn is_ipv4_tcp_syn(pkt: &[u8]) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn promote_and_poll_smoltcp(
     boot_instant: Instant,
-    host_tcp_target: SocketAddr,
-    wifi_net_handle: u64,
+    host_tcp_port: u16,
+    live_net: &Arc<LiveClientNet>,
     protector: &Arc<dyn SocketProtector>,
     stats: &Arc<EngineStats>,
     bridge_wakeup: &Arc<Notify>,
@@ -865,10 +987,10 @@ fn promote_and_poll_smoltcp(
                 sockets.remove(handle);
             } else {
                 let bridge = spawn_host_tcp_bridge(
-                    host_tcp_target,
+                    host_tcp_port,
                     dst_ip,
                     dst_port,
-                    wifi_net_handle,
+                    live_net.clone(),
                     protector.clone(),
                     stats.clone(),
                     bridge_wakeup.clone(),

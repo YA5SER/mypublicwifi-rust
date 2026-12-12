@@ -1,4 +1,7 @@
-use std::net::Ipv4Addr;
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicU16, Ordering};
+
+static IP_ID_COUNTER: AtomicU16 = AtomicU16::new(1);
 
 pub const IPPROTO_ICMP: u8 = 1;
 pub const IPPROTO_TCP: u8 = 6;
@@ -77,13 +80,14 @@ pub fn build_ipv4_udp_packet(
     let udp_len = (8 + payload.len()) as u16;
     let total_len = (20 + 8 + payload.len()) as u16;
     let mut pkt = vec![0u8; total_len as usize];
+    let ip_id = IP_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
 
     // IPv4 Header (20 bytes)
     pkt[0] = 0x45; // Version 4, IHL 5
     pkt[1] = 0x00; // DSCP / ECN
     pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
-    pkt[4..6].copy_from_slice(&0u16.to_be_bytes()); // Identification
-    pkt[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // Don't Fragment
+    pkt[4..6].copy_from_slice(&ip_id.to_be_bytes()); // Identification
+    pkt[6..8].copy_from_slice(&0x0000u16.to_be_bytes()); // Allow fragmentation cleanly on TUN
     pkt[8] = 64; // TTL
     pkt[9] = IPPROTO_UDP;
     // pkt[10..12] = checksum (filled below)
@@ -104,6 +108,73 @@ pub fn build_ipv4_udp_packet(
     pkt[26..28].copy_from_slice(&udp_csum.to_be_bytes());
 
     pkt
+}
+
+/// Build one or more IPv4 packets carrying a UDP datagram safely within `mtu` bytes,
+/// transparently fragmenting jumbo QUIC/UDP packets per RFC 791 so Linux `/dev/tun` never drops them.
+pub fn build_ipv4_udp_packets_mtu_safe(
+    src_ip: Ipv4Addr,
+    src_port: u16,
+    dst_ip: Ipv4Addr,
+    dst_port: u16,
+    payload: &[u8],
+    mtu: usize,
+) -> Vec<Vec<u8>> {
+    let clamped_len = payload.len().min(65507);
+    let safe_payload = &payload[..clamped_len];
+    let effective_mtu = mtu.max(68);
+
+    if 28 + safe_payload.len() <= effective_mtu {
+        return vec![build_ipv4_udp_packet(
+            src_ip,
+            src_port,
+            dst_ip,
+            dst_port,
+            safe_payload,
+        )];
+    }
+
+    // Build complete UDP header + payload once and compute its full-datagram checksum
+    let udp_len = (8 + safe_payload.len()) as u16;
+    let mut udp_seg = vec![0u8; udp_len as usize];
+    udp_seg[0..2].copy_from_slice(&src_port.to_be_bytes());
+    udp_seg[2..4].copy_from_slice(&dst_port.to_be_bytes());
+    udp_seg[4..6].copy_from_slice(&udp_len.to_be_bytes());
+    udp_seg[8..].copy_from_slice(safe_payload);
+    let udp_csum = udp_ipv4_checksum(src_ip, dst_ip, &udp_seg);
+    udp_seg[6..8].copy_from_slice(&udp_csum.to_be_bytes());
+
+    let max_frag_data = ((effective_mtu.saturating_sub(20)) & !7).max(8);
+    let ip_id = IP_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut out = Vec::with_capacity((udp_seg.len() + max_frag_data - 1) / max_frag_data);
+    let mut offset = 0usize;
+
+    while offset < udp_seg.len() {
+        let remaining = udp_seg.len() - offset;
+        let chunk_len = remaining.min(max_frag_data);
+        let more_fragments = offset + chunk_len < udp_seg.len();
+        let frag_offset_units = (offset / 8) as u16;
+        let flags_frag = frag_offset_units | if more_fragments { 0x2000 } else { 0x0000 };
+
+        let total_len = (20 + chunk_len) as u16;
+        let mut pkt = vec![0u8; total_len as usize];
+        pkt[0] = 0x45;
+        pkt[1] = 0x00;
+        pkt[2..4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[4..6].copy_from_slice(&ip_id.to_be_bytes());
+        pkt[6..8].copy_from_slice(&flags_frag.to_be_bytes());
+        pkt[8] = 64;
+        pkt[9] = IPPROTO_UDP;
+        pkt[12..16].copy_from_slice(&src_ip.octets());
+        pkt[16..20].copy_from_slice(&dst_ip.octets());
+        let ip_csum = ipv4_checksum(&pkt[0..20]);
+        pkt[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        pkt[20..].copy_from_slice(&udp_seg[offset..offset + chunk_len]);
+
+        out.push(pkt);
+        offset += chunk_len;
+    }
+    out
 }
 
 /// Build an ICMP Echo Reply (`type = 0`) if `pkt` is an IPv4 ICMP Echo Request (`type = 8`).
@@ -184,6 +255,103 @@ fn udp_ipv4_checksum(src_ip: Ipv4Addr, dst_ip: Ipv4Addr, udp_packet: &[u8]) -> u
     } else {
         res
     }
+}
+
+/// Build an RFC-1035 DNS A-record query packet for `domain`.
+pub fn build_dns_a_query(domain: &str, tx_id: u16) -> Option<Vec<u8>> {
+    let clean = domain.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.len() > 253 || clean.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+
+    let mut pkt = Vec::with_capacity(18 + clean.len());
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00]); // Standard query, Recursion Desired (RD=1)
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT = 1
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ANCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // NSCOUNT = 0
+    pkt.extend_from_slice(&0u16.to_be_bytes()); // ARCOUNT = 0
+
+    for label in clean.split('.') {
+        if label.is_empty() || label.len() > 63 || !label.is_ascii() {
+            return None;
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0); // Root label
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A (1)
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN (1)
+    Some(pkt)
+}
+
+fn skip_dns_name(buf: &[u8], mut pos: usize) -> Option<usize> {
+    for _ in 0..128 {
+        if pos >= buf.len() {
+            return None;
+        }
+        let len = buf[pos];
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            return (pos + 2 <= buf.len()).then_some(pos + 2);
+        }
+        if (len & 0xC0) != 0 {
+            return None;
+        }
+        pos = pos.checked_add(1 + len as usize)?;
+    }
+    None
+}
+
+/// Extract the first IPv4 A-record from a DNS wire response, skipping CNAMEs safely.
+pub fn parse_dns_first_ipv4(resp: &[u8]) -> Option<Ipv4Addr> {
+    if resp.len() < 12 {
+        return None;
+    }
+    // Check QR=1 (response) and RCODE=0 (NOERROR)
+    if (resp[2] & 0x80) == 0 || (resp[3] & 0x0F) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([resp[4], resp[5]]) as usize;
+    let ancount = u16::from_be_bytes([resp[6], resp[7]]) as usize;
+    if ancount == 0 {
+        return None;
+    }
+
+    let mut pos = 12usize;
+    for _ in 0..qdcount {
+        pos = skip_dns_name(resp, pos)?;
+        if pos + 4 > resp.len() {
+            return None;
+        }
+        pos += 4;
+    }
+
+    for _ in 0..ancount {
+        pos = skip_dns_name(resp, pos)?;
+        if pos + 10 > resp.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([resp[pos], resp[pos + 1]]);
+        let rclass = u16::from_be_bytes([resp[pos + 2], resp[pos + 3]]);
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > resp.len() {
+            return None;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            return Some(Ipv4Addr::new(
+                resp[pos],
+                resp[pos + 1],
+                resp[pos + 2],
+                resp[pos + 3],
+            ));
+        }
+        pos += rdlen;
+    }
+    None
 }
 
 /// Safely extract the queried domain name (QNAME) from a DNS UDP payload.
