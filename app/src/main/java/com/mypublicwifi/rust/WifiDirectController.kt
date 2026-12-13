@@ -28,10 +28,36 @@ class WifiDirectController(
     private val isCreating = AtomicBoolean(false)
 
     @Volatile
+    private var creatingSinceMs: Long = 0L
+
+    @Volatile
+    private var consecutiveMissingChecks: Int = 0
+
+    @Volatile
+    private var isStopped: Boolean = false
+
+    @Volatile
     private var desiredSsid: String = "MyPublicWiFi"
 
     @Volatile
     private var desiredPass: String = "12345678"
+
+    private fun runOnMain(block: () -> Unit) {
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            block()
+        } else {
+            mainHandler.post(block)
+        }
+    }
+
+    private fun isCreationActive(): Boolean {
+        if (!isCreating.get()) return false
+        if (System.currentTimeMillis() - creatingSinceMs >= 15_000L) {
+            isCreating.set(false)
+            return false
+        }
+        return true
+    }
 
     private val p2pReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -59,55 +85,79 @@ class WifiDirectController(
     fun startGroup(customSsidInput: String, customPassInput: String) {
         desiredSsid = customSsidInput
         desiredPass = customPassInput
+        isStopped = false
 
-        val mgr = manager
-        if (mgr == null) {
-            updateDirectState {
-                it.copy(active = false, statusMessage = "الجهاز لا يدعم Wi-Fi Direct")
+        runOnMain {
+            if (isStopped) return@runOnMain
+            val mgr = manager
+            if (mgr == null) {
+                updateDirectState {
+                    it.copy(active = false, statusMessage = "الجهاز لا يدعم Wi-Fi Direct")
+                }
+                return@runOnMain
             }
-            return
-        }
 
-        val ch = ensureChannel() ?: return
-        registerReceiverIfNeeded()
-        isCreating.set(true)
-        updateDirectState { it.copy(statusMessage = "جاري تشغيل البث...") }
+            val ch = ensureChannel() ?: return@runOnMain
+            registerReceiverIfNeeded()
+            creatingSinceMs = System.currentTimeMillis()
+            isCreating.set(true)
+            consecutiveMissingChecks = 0
+            updateDirectState { it.copy(statusMessage = "جاري تشغيل البث...") }
 
-        mgr.requestGroupInfo(ch) { existingGroup ->
-            if (existingGroup != null) {
-                mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
-                    override fun onSuccess() {
-                        mainHandler.postDelayed({ createGroupInternal(mgr, ch, allowLegacyFallback = true) }, 350)
-                    }
+            mgr.requestGroupInfo(ch) { existingGroup ->
+                if (isStopped) return@requestGroupInfo
+                if (existingGroup != null) {
+                    mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                        override fun onSuccess() {
+                            if (!isStopped) {
+                                mainHandler.postDelayed({
+                                    if (!isStopped) createGroupInternal(mgr, ch, allowLegacyFallback = true)
+                                }, 350)
+                            }
+                        }
 
-                    override fun onFailure(reason: Int) {
-                        createGroupInternal(mgr, ch, allowLegacyFallback = true)
-                    }
-                })
-            } else {
-                createGroupInternal(mgr, ch, allowLegacyFallback = true)
+                        override fun onFailure(reason: Int) {
+                            if (!isStopped) {
+                                createGroupInternal(mgr, ch, allowLegacyFallback = true)
+                            }
+                        }
+                    })
+                } else {
+                    createGroupInternal(mgr, ch, allowLegacyFallback = true)
+                }
             }
         }
     }
 
     /**
-     * Watchdog check called every 10s while Host is active. If OEM Doze/sleep tore down the
-     * Wi-Fi Direct group, automatically recreates it with the saved SSID & Password.
+     * Watchdog check called every 10s while Host is active. Runs on main looper and only
+     * recreates the group if both `requestGroupInfo` and `p2p*` interface checks fail twice.
      */
     @SuppressLint("MissingPermission")
     fun ensureGroupAlive(customSsidInput: String, customPassInput: String) {
-        if (isCreating.get()) return
         desiredSsid = customSsidInput
         desiredPass = customPassInput
-        val mgr = manager ?: return
-        val ch = ensureChannel() ?: return
+        runOnMain {
+            if (isStopped || isCreationActive()) return@runOnMain
+            val mgr = manager ?: return@runOnMain
+            val ch = ensureChannel() ?: return@runOnMain
 
-        mgr.requestGroupInfo(ch) { group ->
-            if (group != null && group.isGroupOwner) {
-                updateFromGroup(group)
-            } else if (!isCreating.get()) {
-                isCreating.set(true)
-                createGroupInternal(mgr, ch, allowLegacyFallback = true)
+            mgr.requestGroupInfo(ch) { group ->
+                if (isStopped) return@requestGroupInfo
+                if (group != null && group.isGroupOwner) {
+                    consecutiveMissingChecks = 0
+                    updateFromGroup(group)
+                } else if (NetworkInspector.hasActiveP2pInterface()) {
+                    consecutiveMissingChecks = 0
+                } else {
+                    consecutiveMissingChecks += 1
+                    if (consecutiveMissingChecks >= 2 && !isCreationActive()) {
+                        creatingSinceMs = System.currentTimeMillis()
+                        isCreating.set(true)
+                        consecutiveMissingChecks = 0
+                        createGroupInternal(mgr, ch, allowLegacyFallback = true)
+                    }
+                }
             }
         }
     }
@@ -118,6 +168,10 @@ class WifiDirectController(
         ch: WifiP2pManager.Channel,
         allowLegacyFallback: Boolean
     ) {
+        if (isStopped) {
+            isCreating.set(false)
+            return
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val normalizedSsid = HostPrefs.normalizeDirectSsid(desiredSsid)
             val safePass = HostPrefs.sanitizePassword(desiredPass)
@@ -130,15 +184,24 @@ class WifiDirectController(
 
                 mgr.createGroup(ch, cfg, object : WifiP2pManager.ActionListener {
                     override fun onSuccess() {
-                        isCreating.set(false)
+                        if (isStopped) {
+                            isCreating.set(false)
+                            return
+                        }
                         updateDirectState {
                             it.copy(active = true, statusMessage = "البث نشط، جاري التجهيز...")
                         }
-                        pollGroupDetailsWithRetry(retriesLeft = 8)
+                        pollGroupDetailsWithRetry(retriesLeft = 6) {
+                            if (!isStopped && allowLegacyFallback) {
+                                createLegacyGroup(mgr, ch)
+                            } else {
+                                isCreating.set(false)
+                            }
+                        }
                     }
 
                     override fun onFailure(reason: Int) {
-                        if (allowLegacyFallback) {
+                        if (!isStopped && allowLegacyFallback) {
                             createLegacyGroup(mgr, ch)
                         } else {
                             handleCreateFailure(reason)
@@ -155,13 +218,22 @@ class WifiDirectController(
 
     @SuppressLint("MissingPermission")
     private fun createLegacyGroup(mgr: WifiP2pManager, ch: WifiP2pManager.Channel) {
+        if (isStopped) {
+            isCreating.set(false)
+            return
+        }
         mgr.createGroup(ch, object : WifiP2pManager.ActionListener {
             override fun onSuccess() {
-                isCreating.set(false)
+                if (isStopped) {
+                    isCreating.set(false)
+                    return
+                }
                 updateDirectState {
                     it.copy(active = true, statusMessage = "البث نشط، جاري التجهيز...")
                 }
-                pollGroupDetailsWithRetry(retriesLeft = 8)
+                pollGroupDetailsWithRetry(retriesLeft = 8) {
+                    isCreating.set(false)
+                }
             }
 
             override fun onFailure(reason: Int) {
@@ -184,10 +256,23 @@ class WifiDirectController(
         onGroupUpdated?.invoke()
     }
 
-    private fun pollGroupDetailsWithRetry(retriesLeft: Int) {
+    private fun pollGroupDetailsWithRetry(
+        retriesLeft: Int,
+        onAllRetriesFailed: (() -> Unit)? = null
+    ) {
         queryGroupDetails { hasSsid ->
-            if (!hasSsid && retriesLeft > 0) {
-                mainHandler.postDelayed({ pollGroupDetailsWithRetry(retriesLeft - 1) }, 450)
+            if (hasSsid) {
+                isCreating.set(false)
+            } else if (!isStopped && retriesLeft > 0) {
+                mainHandler.postDelayed({
+                    if (!isStopped) {
+                        pollGroupDetailsWithRetry(retriesLeft - 1, onAllRetriesFailed)
+                    } else {
+                        isCreating.set(false)
+                    }
+                }, 450)
+            } else {
+                onAllRetriesFailed?.invoke()
             }
         }
     }
@@ -228,20 +313,25 @@ class WifiDirectController(
 
     @SuppressLint("MissingPermission")
     fun stopGroup() {
+        isStopped = true
         isCreating.set(false)
-        unregisterReceiverIfNeeded()
-        val mgr = manager
-        val ch = channel
-        if (mgr != null && ch != null) {
-            mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
-                override fun onSuccess() {}
-                override fun onFailure(reason: Int) {}
-            })
+        consecutiveMissingChecks = 0
+        runOnMain {
+            mainHandler.removeCallbacksAndMessages(null)
+            unregisterReceiverIfNeeded()
+            val mgr = manager
+            val ch = channel
+            if (mgr != null && ch != null) {
+                mgr.removeGroup(ch, object : WifiP2pManager.ActionListener {
+                    override fun onSuccess() {}
+                    override fun onFailure(reason: Int) {}
+                })
+            }
+            updateDirectState {
+                WifiDirectState(active = false, statusMessage = "متوقف")
+            }
+            onGroupUpdated?.invoke()
         }
-        updateDirectState {
-            WifiDirectState(active = false, statusMessage = "متوقف")
-        }
-        onGroupUpdated?.invoke()
     }
 
     private fun registerReceiverIfNeeded() {

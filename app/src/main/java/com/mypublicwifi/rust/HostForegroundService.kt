@@ -117,8 +117,10 @@ class HostForegroundService : Service() {
     }
 
     private fun startHostEngine(useWifiDirect: Boolean, customSsid: String, customPass: String) {
+        // Ensure the Host process itself has fwmark = 0 so LAN listener sockets (:9050/:9051/:8282)
+        // reply over p2p-wlan0-0 / ap0 instead of being misrouted out wlan0.
+        unbindProcessNetwork()
         val detected = NetworkInspector.detectHostUpstreamWifi(applicationContext)
-        bindProcessToUpstreamWifi()
         RustBridge.updateAppState {
             it.copy(
                 upstreamIp = detected.localIp,
@@ -173,24 +175,6 @@ class HostForegroundService : Service() {
         stopHostRuntimeOnly()
     }
 
-    private fun bindProcessToUpstreamWifi() {
-        try {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
-            for (net in cm.allNetworks) {
-                val caps = cm.getNetworkCapabilities(net) ?: continue
-                if (!caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) continue
-                val lp = cm.getLinkProperties(net) ?: continue
-                val iface = lp.interfaceName.orEmpty().lowercase()
-                if (iface.contains("p2p") || iface.startsWith("ap") || iface.startsWith("swlan")) {
-                    continue
-                }
-                cm.bindProcessToNetwork(net)
-                return
-            }
-        } catch (_: Throwable) {
-        }
-    }
-
     private fun unbindProcessNetwork() {
         try {
             val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
@@ -227,18 +211,19 @@ class HostForegroundService : Service() {
         providedLp: LinkProperties? = null
     ) {
         if (isPaused) return
+        val caps = cm.getNetworkCapabilities(network) ?: return
+        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) return
         val lp = providedLp ?: cm.getLinkProperties(network) ?: return
-        val iface = lp.interfaceName.orEmpty().lowercase()
-        if (iface.contains("p2p") || iface.startsWith("ap") || iface.startsWith("swlan")) {
+        val iface = lp.interfaceName.orEmpty()
+        if (NetworkInspector.isHotspotInterface(iface)) {
             return
-        }
-        try {
-            cm.bindProcessToNetwork(network)
-        } catch (_: Throwable) {
         }
         val ip = lp.linkAddresses
             .firstOrNull { it.address is Inet4Address && !it.address.isLoopbackAddress }
             ?.address?.hostAddress.orEmpty()
+        if (ip.isBlank()) {
+            return
+        }
         val dns = lp.dnsServers
             .filterIsInstance<Inet4Address>()
             .mapNotNull { it.hostAddress }
@@ -275,7 +260,6 @@ class HostForegroundService : Service() {
                     acquireAntiSleepLocks()
                     val detected = NetworkInspector.detectHostUpstreamWifi(applicationContext)
                     if (detected.netHandle != 0L) {
-                        bindProcessToUpstreamWifi()
                         RustBridge.updateUpstreamNetwork(detected.netHandle, detected.dnsCsv)
                         RustBridge.updateAppState {
                             it.copy(

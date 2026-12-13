@@ -45,7 +45,8 @@ data class AppState(
     val upstreamIp: String = "",
     val upstreamDnsCsv: String = "8.8.8.8,1.1.1.1",
     val hotspotLanIp: String = "192.168.49.1",
-    val detectedClientGatewayIp: String = "192.168.49.1"
+    val detectedClientGatewayIp: String = "192.168.49.1",
+    val detectedClientWifiIp: String = ""
 )
 
 object RustBridge {

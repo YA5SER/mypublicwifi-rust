@@ -69,7 +69,14 @@ class ClientVpnService : VpnService() {
             }
             ACTION_RESUME_CLIENT -> {
                 val savedIp = HostPrefs.getClientHostIp(applicationContext)
-                val targetIp = savedIp.ifBlank { activeHostIp }
+                val wifiInfo = NetworkInspector.detectClientHotspotWifi(applicationContext)
+                val targetIp = if (wifiInfo.clientLocalIp.isNotBlank() &&
+                    !isSameSlash24(savedIp, wifiInfo.clientLocalIp)
+                ) {
+                    wifiInfo.gatewayIp
+                } else {
+                    savedIp.ifBlank { activeHostIp }
+                }
                 if (prepare(this) != null) {
                     val activityIntent = Intent(this, MainActivity::class.java).apply {
                         addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -119,6 +126,11 @@ class ClientVpnService : VpnService() {
             .addDnsServer("8.8.8.8")
             .allowFamily(OsConstants.AF_INET)
 
+        try {
+            builder.addDisallowedApplication(packageName)
+        } catch (_: Throwable) {
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             builder.setMetered(false)
         }
@@ -160,6 +172,12 @@ class ClientVpnService : VpnService() {
         }
     }
 
+    private fun isSameSlash24(ipA: String, ipB: String): Boolean {
+        val a = ipA.trim().split(".")
+        val b = ipB.trim().split(".")
+        return a.size == 4 && b.size == 4 && a[0] == b[0] && a[1] == b[1] && a[2] == b[2]
+    }
+
     private fun refreshClientWifiHandle(cm: ConnectivityManager, network: Network) {
         if (isPaused) return
         val caps = cm.getNetworkCapabilities(network) ?: return
@@ -168,6 +186,13 @@ class ClientVpnService : VpnService() {
 
         val detected = NetworkInspector.detectClientHotspotWifi(applicationContext)
         val handle = if (detected.wifiNetHandle != 0L) detected.wifiNetHandle else network.networkHandle
+        if (detected.clientLocalIp.isNotBlank() &&
+            detected.gatewayIp.isNotBlank() &&
+            !isSameSlash24(activeHostIp, detected.clientLocalIp)
+        ) {
+            activeHostIp = detected.gatewayIp
+            HostPrefs.saveClientHostIp(applicationContext, activeHostIp)
+        }
         val hostIp = activeHostIp.ifBlank { detected.gatewayIp }
         RustBridge.updateClientNetwork(handle, hostIp)
     }
@@ -196,6 +221,13 @@ class ClientVpnService : VpnService() {
                     acquireLowLatencyLocks()
                     val detected = NetworkInspector.detectClientHotspotWifi(applicationContext)
                     if (detected.wifiNetHandle != 0L) {
+                        if (detected.clientLocalIp.isNotBlank() &&
+                            detected.gatewayIp.isNotBlank() &&
+                            !isSameSlash24(activeHostIp, detected.clientLocalIp)
+                        ) {
+                            activeHostIp = detected.gatewayIp
+                            HostPrefs.saveClientHostIp(applicationContext, activeHostIp)
+                        }
                         val hostIp = activeHostIp.ifBlank { detected.gatewayIp }
                         RustBridge.updateClientNetwork(detected.wifiNetHandle, hostIp)
                     }
