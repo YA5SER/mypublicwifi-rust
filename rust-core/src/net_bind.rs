@@ -106,7 +106,15 @@ pub async fn connect_protected_tcp_with_retry(
 ) -> io::Result<TcpStream> {
     let mut last_err = None;
     for attempt in 0..=retries {
-        let handle = net_handle.load(Ordering::Relaxed);
+        let raw_handle = net_handle.load(Ordering::Relaxed);
+        // On the final retry in Host mode (`protector.is_none()`), fall back to OS default
+        // routing (`net_handle = 0`) so a stale/mismatched handle never blackholes Host traffic.
+        let handle = if protector.is_none() && attempt > 0 && attempt == retries && raw_handle != 0
+        {
+            0
+        } else {
+            raw_handle
+        };
         match connect_protected_tcp(target, handle, protector, per_attempt_timeout).await {
             Ok(s) => return Ok(s),
             Err(e) => {

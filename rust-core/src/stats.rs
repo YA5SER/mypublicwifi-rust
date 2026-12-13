@@ -29,6 +29,8 @@ pub struct EngineStats {
     pub host_running: AtomicBool,
     pub client_running: AtomicBool,
     pub udp_fast_path_ready: AtomicBool,
+    pub host_generation: AtomicU64,
+    pub client_generation: AtomicU64,
     pub tcp_active: AtomicU64,
     pub tcp_total: AtomicU64,
     pub udp_flows_active: AtomicU64,
@@ -39,6 +41,7 @@ pub struct EngineStats {
     pub bytes_down: AtomicU64,
     pub connected_clients: AtomicU64,
     pub blocked_requests: AtomicU64,
+    last_error_log_epoch_s: AtomicU64,
     recent_domains: Mutex<VecDeque<String>>,
     logs: Mutex<VecDeque<String>>,
 }
@@ -55,6 +58,8 @@ impl EngineStats {
             host_running: AtomicBool::new(false),
             client_running: AtomicBool::new(false),
             udp_fast_path_ready: AtomicBool::new(false),
+            host_generation: AtomicU64::new(0),
+            client_generation: AtomicU64::new(0),
             tcp_active: AtomicU64::new(0),
             tcp_total: AtomicU64::new(0),
             udp_flows_active: AtomicU64::new(0),
@@ -65,6 +70,7 @@ impl EngineStats {
             bytes_down: AtomicU64::new(0),
             connected_clients: AtomicU64::new(0),
             blocked_requests: AtomicU64::new(0),
+            last_error_log_epoch_s: AtomicU64::new(0),
             recent_domains: Mutex::new(VecDeque::with_capacity(32)),
             logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
         }
@@ -84,6 +90,23 @@ impl EngineStats {
                 guard.pop_front();
             }
             guard.push_back(formatted);
+        }
+    }
+
+    /// Log diagnostic events while rate-limiting repeats so hot packet loops never flood UI logs.
+    pub fn log_throttled(&self, min_interval_secs: u64, msg: impl Into<String>) {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let prev = self.last_error_log_epoch_s.load(Ordering::Relaxed);
+        if now.saturating_sub(prev) >= min_interval_secs
+            && self
+                .last_error_log_epoch_s
+                .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            self.log(msg);
         }
     }
 

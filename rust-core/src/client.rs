@@ -283,12 +283,17 @@ pub async fn run_client_packet_engine(
     tun_out_tx: mpsc::Sender<Vec<u8>>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
+    let my_gen = stats.client_generation.fetch_add(1, Ordering::SeqCst) + 1;
     stats.reset_counters();
-    stats.client_running.store(true, Ordering::Relaxed);
+    stats.client_running.store(true, Ordering::SeqCst);
     let initial_host_ip = live_net.host_ip();
     stats.log(format!(
-        "بدء محرك العميل Rust -> المضيف {}:{} / UDP:{} (MTU {})",
-        initial_host_ip, cfg.host_tcp_port, cfg.host_udp_port, cfg.mtu
+        "بدء محرك العميل -> {}:{} / UDP:{} (Handle:{} | MTU {})",
+        initial_host_ip,
+        cfg.host_tcp_port,
+        cfg.host_udp_port,
+        live_net.handle(),
+        cfg.mtu
     ));
 
     // 1. Bind protected Fast-Path Wi-Fi UDP socket wrapped in RwLock for dynamic handle rebinding
@@ -367,7 +372,12 @@ pub async fn run_client_packet_engine(
 
                     let ping = UdpTunnelFrame::encode_ping(nonce);
                     nonce = nonce.wrapping_add(1);
-                    let _ = rx_sock.send_to(&ping, current_target).await;
+                    if let Err(e) = rx_sock.send_to(&ping, current_target).await {
+                        udp_stats.log_throttled(
+                            6,
+                            format!("فشل إرسال UDP PING للمضيف {}: {}", current_target, e),
+                        );
+                    }
                 }
                 res = rx_sock.recv_from(&mut buf) => {
                     let Ok((n, _)) = res else {
@@ -711,8 +721,10 @@ pub async fn run_client_packet_engine(
 
     fast_udp_task.abort();
     fallback_udp_task.abort();
-    stats.client_running.store(false, Ordering::Relaxed);
-    stats.log("تم إيقاف محرك العميل Rust");
+    if stats.client_generation.load(Ordering::SeqCst) == my_gen {
+        stats.client_running.store(false, Ordering::SeqCst);
+        stats.log("تم إيقاف محرك العميل Rust");
+    }
     Ok(())
 }
 
@@ -867,7 +879,11 @@ fn spawn_host_tcp_bridge(
         .await
         {
             Ok(s) => s,
-            Err(_) => {
+            Err(e) => {
+                stats.log_throttled(
+                    6,
+                    format!("تعذر الاتصال بالمضيف {}: {}", host_tcp_target, e),
+                );
                 let _ = from_remote_tx.send(RemoteTcpEvent::Failed).await;
                 wakeup.notify_one();
                 return;

@@ -197,8 +197,17 @@ pub extern "system" fn Java_com_mypublicwifi_rust_RustBridge_nativeUpdateUpstrea
 ) {
     let eng = GlobalEngine::instance();
     let dns_str = jstring_to_rust(&mut env, &dns_csv);
-    eng.host_live_net
-        .update(upstream_net_handle as u64, parse_dns_csv(&dns_str));
+    let handle_u64 = upstream_net_handle as u64;
+    if eng
+        .host_live_net
+        .update(handle_u64, parse_dns_csv(&dns_str))
+    {
+        eng.stats.log(format!(
+            "تحديث شبكة المضيف (Handle:{} | DNS:{:?})",
+            handle_u64,
+            eng.host_live_net.dns_list()
+        ));
+    }
 }
 
 #[no_mangle]
@@ -903,5 +912,84 @@ mod tests {
         }
 
         let _ = h_stop_tx.send(true);
+    }
+
+    #[tokio::test]
+    async fn test_host_rapid_restart_bind_retry_and_generation_guard() {
+        use crate::protocol::{CMD_HEALTH_PING, MAGIC, STATUS_OK};
+
+        let hp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let host_tcp_port = hp.local_addr().unwrap().port();
+        drop(hp);
+        let up = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let host_udp_port = up.local_addr().unwrap().port();
+        drop(up);
+        let pp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy_port = pp.local_addr().unwrap().port();
+        drop(pp);
+
+        let stats = Arc::new(EngineStats::new());
+        let policy = Arc::new(PolicyEngine::new());
+        let live_net = Arc::new(LiveUpstreamNet::new(0, vec![]));
+
+        let (h1_stop_tx, h1_stop_rx) = watch::channel(false);
+        tokio::spawn(run_host_server(
+            HostConfig {
+                tcp_port: host_tcp_port,
+                udp_port: host_udp_port,
+                proxy_port,
+            },
+            live_net.clone(),
+            stats.clone(),
+            policy.clone(),
+            h1_stop_rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(stats.host_running.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Rapid Pause -> Resume simulation: signal old host stop and immediately launch new host on same ports
+        let _ = h1_stop_tx.send(true);
+        let (h2_stop_tx, h2_stop_rx) = watch::channel(false);
+        tokio::spawn(run_host_server(
+            HostConfig {
+                tcp_port: host_tcp_port,
+                udp_port: host_udp_port,
+                proxy_port,
+            },
+            live_net,
+            stats.clone(),
+            policy,
+            h2_stop_rx,
+        ));
+
+        let mut health_ok = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(mut sock) =
+                tokio::net::TcpStream::connect(("127.0.0.1", host_tcp_port)).await
+            {
+                if sock
+                    .write_all(&[MAGIC[0], MAGIC[1], CMD_HEALTH_PING])
+                    .await
+                    .is_ok()
+                {
+                    let mut reply = [0u8; 1];
+                    if sock.read_exact(&mut reply).await.is_ok() && reply[0] == STATUS_OK {
+                        health_ok = true;
+                        break;
+                    }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        assert!(health_ok, "restarted host failed health ping");
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(stats.host_generation.load(std::sync::atomic::Ordering::SeqCst), 2);
+        assert!(stats.host_running.load(std::sync::atomic::Ordering::SeqCst));
+
+        let _ = h2_stop_tx.send(true);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!stats.host_running.load(std::sync::atomic::Ordering::SeqCst));
     }
 }

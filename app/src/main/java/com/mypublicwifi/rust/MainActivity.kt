@@ -159,7 +159,8 @@ class MainActivity : ComponentActivity() {
                 upstreamIp = hostInfo.localIp,
                 upstreamDnsCsv = hostInfo.dnsCsv,
                 hotspotLanIp = hostInfo.hotspotLanIp,
-                detectedClientGatewayIp = clientInfo.gatewayIp
+                detectedClientGatewayIp = clientInfo.gatewayIp,
+                detectedClientWifiIp = clientInfo.clientLocalIp
             )
         }
         RustBridge.refreshStatsFromRust()
@@ -286,8 +287,14 @@ private fun MainScreen(
     var showPassword by remember { mutableStateOf(false) }
 
     val savedClientIp = remember { HostPrefs.getClientHostIp(context) }
-    var clientHostIpInput by remember(appState.detectedClientGatewayIp) {
-        mutableStateOf(savedClientIp.ifBlank { appState.detectedClientGatewayIp })
+    var clientHostIpInput by remember(appState.detectedClientGatewayIp, appState.detectedClientWifiIp) {
+        mutableStateOf(
+            if (appState.detectedClientWifiIp.isNotBlank()) {
+                appState.detectedClientGatewayIp
+            } else {
+                savedClientIp.ifBlank { appState.detectedClientGatewayIp }
+            }
+        )
     }
     var showLogs by remember { mutableStateOf(false) }
 
