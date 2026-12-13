@@ -64,11 +64,17 @@ impl LiveUpstreamNet {
             .unwrap_or_else(|_| Self::normalize_dns(Vec::new()))
     }
 
-    pub fn update(&self, net_handle: u64, dns_servers: Vec<SocketAddr>) {
-        self.net_handle.store(net_handle, Ordering::Relaxed);
+    pub fn update(&self, net_handle: u64, dns_servers: Vec<SocketAddr>) -> bool {
+        let normalized = Self::normalize_dns(dns_servers);
+        let prev_handle = self.net_handle.swap(net_handle, Ordering::Relaxed);
+        let mut dns_changed = false;
         if let Ok(mut guard) = self.dns_servers.write() {
-            *guard = Self::normalize_dns(dns_servers);
+            if *guard != normalized {
+                *guard = normalized;
+                dns_changed = true;
+            }
         }
+        prev_handle != net_handle || dns_changed
     }
 
     fn normalize_dns(mut dns: Vec<SocketAddr>) -> Vec<SocketAddr> {
@@ -139,6 +145,34 @@ impl SharedHostCtx {
     }
 }
 
+async fn bind_tcp_with_retry(port: u16) -> io::Result<TcpListener> {
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    for attempt in 0..15 {
+        match TcpListener::bind(addr).await {
+            Ok(listener) => return Ok(listener),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < 14 => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    TcpListener::bind(addr).await
+}
+
+async fn bind_udp_with_retry(port: u16) -> io::Result<UdpSocket> {
+    let addr = SocketAddr::from(([0, 0, 0, 0], port));
+    for attempt in 0..15 {
+        match UdpSocket::bind(addr).await {
+            Ok(sock) => return Ok(sock),
+            Err(e) if e.kind() == io::ErrorKind::AddrInUse && attempt < 14 => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    UdpSocket::bind(addr).await
+}
+
 /// Run the Host Engine until `shutdown_rx` signals `true`.
 pub async fn run_host_server(
     cfg: HostConfig,
@@ -147,23 +181,24 @@ pub async fn run_host_server(
     policy: Arc<PolicyEngine>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> io::Result<()> {
-    let tcp_listener = TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], cfg.tcp_port))).await?;
-    let udp_listener = Arc::new(
-        UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], cfg.udp_port))).await?,
-    );
+    let my_gen = stats.host_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let tcp_listener = bind_tcp_with_retry(cfg.tcp_port).await?;
+    let udp_listener = Arc::new(bind_udp_with_retry(cfg.udp_port).await?);
     let proxy_listener = if cfg.proxy_port > 0 {
-        TcpListener::bind(SocketAddr::from(([0, 0, 0, 0], cfg.proxy_port)))
-            .await
-            .ok()
+        bind_tcp_with_retry(cfg.proxy_port).await.ok()
     } else {
         None
     };
 
     stats.reset_counters();
-    stats.host_running.store(true, Ordering::Relaxed);
+    stats.host_running.store(true, Ordering::SeqCst);
     stats.log(format!(
-        "تم تشغيل محرك المضيف Rust (TCP:{} | UDP:{} | Proxy:{})",
-        cfg.tcp_port, cfg.udp_port, cfg.proxy_port
+        "محرك المضيف نشط (TCP:{} | UDP:{} | Proxy:{} | Handle:{} | DNS:{:?})",
+        cfg.tcp_port,
+        cfg.udp_port,
+        cfg.proxy_port,
+        live_net.handle(),
+        live_net.dns_list()
     ));
 
     let ctx = Arc::new(SharedHostCtx {
@@ -312,13 +347,20 @@ pub async fn run_host_server(
         }
     }
 
+    drop(tcp_listener);
+    drop(udp_listener);
     udp_task.abort();
     keepalive_task.abort();
     if let Some(t) = proxy_task {
         t.abort();
+        let _ = t.await;
     }
-    stats.host_running.store(false, Ordering::Relaxed);
-    stats.log("تم إيقاف محرك المضيف Rust");
+    let _ = udp_task.await;
+    let _ = keepalive_task.await;
+    if stats.host_generation.load(Ordering::SeqCst) == my_gen {
+        stats.host_running.store(false, Ordering::SeqCst);
+        stats.log("تم إيقاف محرك المضيف Rust");
+    }
     Ok(())
 }
 
@@ -331,6 +373,28 @@ fn hash_socket_addr(addr: SocketAddr) -> u64 {
         SocketAddr::V6(v6) => {
             let segs = v6.ip().segments();
             ((segs[6] as u64) << 32) | ((segs[7] as u64) << 16) | (v6.port() as u64)
+        }
+    }
+}
+
+async fn connect_upstream_tcp(
+    ctx: &Arc<SharedHostCtx>,
+    target: SocketAddr,
+) -> io::Result<TcpStream> {
+    match connect_protected_tcp_with_retry(
+        target,
+        &ctx.live_net.net_handle,
+        None,
+        Duration::from_secs(20),
+        1,
+    )
+    .await
+    {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            ctx.stats
+                .log_throttled(5, format!("فشل اتصال خارجي {}: {}", target, e));
+            Err(e)
         }
     }
 }
@@ -363,15 +427,7 @@ async fn handle_tunnel_tcp_client(
             let dst_port = u16::from_be_bytes([target_buf[4], target_buf[5]]);
             let target = SocketAddr::V4(SocketAddrV4::new(dst_ip, dst_port));
 
-            let remote = match connect_protected_tcp_with_retry(
-                target,
-                &ctx.live_net.net_handle,
-                None,
-                Duration::from_secs(20),
-                1,
-            )
-            .await
-            {
+            let remote = match connect_upstream_tcp(&ctx, target).await {
                 Ok(s) => s,
                 Err(_) => {
                     let _ = stream.write_all(&[STATUS_CONNECT_ERR]).await;
@@ -463,7 +519,7 @@ async fn relay_bidirectional_tcp(
         let mut buf = vec![0u8; 64 * 1024];
         let mut first_packet = true;
         loop {
-            let n = match tokio::time::timeout(Duration::from_secs(180), c_read.read(&mut buf)).await {
+            let n = match tokio::time::timeout(Duration::from_secs(600), c_read.read(&mut buf)).await {
                 Ok(Ok(n)) => n,
                 _ => {
                     let _ = r_write.shutdown().await;
@@ -500,7 +556,7 @@ async fn relay_bidirectional_tcp(
     let mut down_fut = Box::pin(async {
         let mut buf = vec![0u8; 64 * 1024];
         loop {
-            let n = match tokio::time::timeout(Duration::from_secs(180), r_read.read(&mut buf)).await {
+            let n = match tokio::time::timeout(Duration::from_secs(600), r_read.read(&mut buf)).await {
                 Ok(Ok(n)) => n,
                 _ => {
                     let _ = c_write.flush().await;
@@ -645,63 +701,85 @@ fn dispatch_client_udp_datagram(
     });
 }
 
-/// Forward raw wire DNS query over live upstream network (UDP:53 then TCP:53 fallback).
+async fn try_udp_dns_query(
+    dns_server: SocketAddr,
+    net_handle: u64,
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    let sock = bind_protected_udp(SocketAddr::from(([0, 0, 0, 0], 0)), net_handle, None).ok()?;
+    sock.send_to(query, dns_server).await.ok()?;
+    let mut rbuf = [0u8; 4096];
+    let (n, _) = tokio::time::timeout(Duration::from_millis(1500), sock.recv_from(&mut rbuf))
+        .await
+        .ok()?
+        .ok()?;
+    (n >= 12).then(|| rbuf[..n].to_vec())
+}
+
+async fn try_tcp_dns_query(
+    dns_server: SocketAddr,
+    net_handle: u64,
+    query: &[u8],
+) -> Option<Vec<u8>> {
+    let mut tcp = connect_protected_tcp(
+        dns_server,
+        net_handle,
+        None,
+        Duration::from_millis(2000),
+    )
+    .await
+    .ok()?;
+    let qlen = (query.len() as u16).to_be_bytes();
+    tcp.write_all(&qlen).await.ok()?;
+    tcp.write_all(query).await.ok()?;
+    tcp.flush().await.ok()?;
+    let mut len_buf = [0u8; 2];
+    tokio::time::timeout(Duration::from_millis(2000), tcp.read_exact(&mut len_buf))
+        .await
+        .ok()?
+        .ok()?;
+    let rlen = u16::from_be_bytes(len_buf) as usize;
+    if !(12..=4096).contains(&rlen) {
+        return None;
+    }
+    let mut rbuf = vec![0u8; rlen];
+    tokio::time::timeout(Duration::from_millis(2000), tcp.read_exact(&mut rbuf))
+        .await
+        .ok()?
+        .ok()?;
+    Some(rbuf)
+}
+
+/// Forward raw wire DNS query over live upstream network (UDP:53 then OS-default UDP:53, then TCP:53 fallback).
 async fn forward_raw_dns_query(live_net: &LiveUpstreamNet, query: &[u8]) -> Option<Vec<u8>> {
     let net_handle = live_net.handle();
     let dns_servers = live_net.dns_list();
 
     for &dns_server in &dns_servers {
-        if let Ok(sock) =
-            bind_protected_udp(SocketAddr::from(([0, 0, 0, 0], 0)), net_handle, None)
-        {
-            if sock.send_to(query, dns_server).await.is_ok() {
-                let mut rbuf = [0u8; 4096];
-                if let Ok(Ok((n, _))) =
-                    tokio::time::timeout(Duration::from_millis(1500), sock.recv_from(&mut rbuf))
-                        .await
-                {
-                    if n >= 12 {
-                        return Some(rbuf[..n].to_vec());
-                    }
-                }
+        if let Some(resp) = try_udp_dns_query(dns_server, net_handle, query).await {
+            return Some(resp);
+        }
+    }
+
+    if net_handle != 0 {
+        for &dns_server in dns_servers.iter().take(2) {
+            if let Some(resp) = try_udp_dns_query(dns_server, 0, query).await {
+                return Some(resp);
             }
         }
     }
 
     // Fallback: DNS-over-TCP (RFC 1035 Section 4.2.2) in case voucher router drops UDP:53
     for &dns_server in dns_servers.iter().take(2) {
-        if let Ok(mut tcp) = connect_protected_tcp(
-            dns_server,
-            net_handle,
-            None,
-            Duration::from_millis(2000),
-        )
-        .await
-        {
-            let qlen = (query.len() as u16).to_be_bytes();
-            if tcp.write_all(&qlen).await.is_ok()
-                && tcp.write_all(query).await.is_ok()
-                && tcp.flush().await.is_ok()
-            {
-                let mut len_buf = [0u8; 2];
-                if tokio::time::timeout(Duration::from_millis(2000), tcp.read_exact(&mut len_buf))
-                    .await
-                    .is_ok()
-                {
-                    let rlen = u16::from_be_bytes(len_buf) as usize;
-                    if (12..=4096).contains(&rlen) {
-                        let mut rbuf = vec![0u8; rlen];
-                        if tokio::time::timeout(
-                            Duration::from_millis(2000),
-                            tcp.read_exact(&mut rbuf),
-                        )
-                        .await
-                        .is_ok()
-                        {
-                            return Some(rbuf);
-                        }
-                    }
-                }
+        if let Some(resp) = try_tcp_dns_query(dns_server, net_handle, query).await {
+            return Some(resp);
+        }
+    }
+
+    if net_handle != 0 {
+        for &dns_server in dns_servers.iter().take(2) {
+            if let Some(resp) = try_tcp_dns_query(dns_server, 0, query).await {
+                return Some(resp);
             }
         }
     }
@@ -745,6 +823,11 @@ async fn handle_smart_dns_query(
             &resp,
         );
         sink.send_encoded(encoded).await;
+    } else {
+        ctx.stats.log_throttled(
+            5,
+            format!("تعذر حل DNS عبر الشبكة (Handle:{})", ctx.live_net.handle()),
+        );
     }
 }
 
@@ -883,15 +966,7 @@ async fn handle_standard_proxy_client(
             }
         };
 
-        let remote = match connect_protected_tcp_with_retry(
-            target_addr,
-            &ctx.live_net.net_handle,
-            None,
-            Duration::from_secs(20),
-            1,
-        )
-        .await
-        {
+        let remote = match connect_upstream_tcp(&ctx, target_addr).await {
             Ok(r) => r,
             Err(_) => {
                 let _ = stream
@@ -990,15 +1065,7 @@ async fn handle_standard_proxy_client(
                     return Ok(());
                 }
             };
-            let mut remote = match connect_protected_tcp_with_retry(
-                target_addr,
-                &ctx.live_net.net_handle,
-                None,
-                Duration::from_secs(20),
-                1,
-            )
-            .await
-            {
+            let mut remote = match connect_upstream_tcp(&ctx, target_addr).await {
                 Ok(r) => r,
                 Err(_) => {
                     let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
@@ -1037,15 +1104,7 @@ async fn handle_standard_proxy_client(
                 return Ok(());
             }
         };
-        let mut remote = match connect_protected_tcp_with_retry(
-            target_addr,
-            &ctx.live_net.net_handle,
-            None,
-            Duration::from_secs(20),
-            1,
-        )
-        .await
-        {
+        let mut remote = match connect_upstream_tcp(&ctx, target_addr).await {
             Ok(r) => r,
             Err(_) => {
                 let _ = stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\n\r\n").await;
