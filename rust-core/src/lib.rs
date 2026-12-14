@@ -874,6 +874,9 @@ mod tests {
             assert!(out.contains("200 OK"));
             assert!(out.contains("FindProxyForURL"));
             assert!(out.contains(&format!("PROXY 192.168.49.1:{}", proxy_port)));
+            // Regression guard: PAC must never call isInNet() (stalls Edge DNS on Wi-Fi Direct)
+            assert!(!out.contains("isInNet"));
+            assert!(!out.contains("; DIRECT"));
         }
 
         // Test B: Plain HTTP proxy GET http://127.0.0.1:<origin_port>/connecttest.txt
@@ -909,6 +912,49 @@ mod tests {
             s.read_exact(&mut resp).await.unwrap();
             assert_eq!(resp[0], 0x05);
             assert_eq!(resp[1], 0x08);
+        }
+
+        // Test D: SOCKS5 UDP ASSOCIATE (CMD = 0x03) round-trip echo (Telegram Desktop VoIP)
+        {
+            let udp_echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let echo_port = udp_echo.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let mut b = [0u8; 256];
+                if let Ok((n, src)) = udp_echo.recv_from(&mut b).await {
+                    let _ = udp_echo.send_to(&b[..n], src).await;
+                }
+            });
+
+            let mut ctrl = tokio::net::TcpStream::connect(&proxy_addr).await.unwrap();
+            ctrl.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+            let mut m = [0u8; 2];
+            ctrl.read_exact(&mut m).await.unwrap();
+            assert_eq!(m, [0x05, 0x00]);
+
+            // CMD=0x03 (UDP ASSOCIATE), ATYP=0x01, 0.0.0.0:0
+            ctrl.write_all(&[0x05, 0x03, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                .await
+                .unwrap();
+            let mut rep = [0u8; 10];
+            ctrl.read_exact(&mut rep).await.unwrap();
+            assert_eq!(rep[0], 0x05);
+            assert_eq!(rep[1], 0x00);
+            let relay_ip = Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7]);
+            let relay_port = u16::from_be_bytes([rep[8], rep[9]]);
+            assert!(relay_port > 0);
+
+            let cli_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let mut pkt = vec![0x00, 0x00, 0x00, 0x01, 127, 0, 0, 1];
+            pkt.extend_from_slice(&echo_port.to_be_bytes());
+            pkt.extend_from_slice(b"TG_UDP_OK");
+            cli_udp.send_to(&pkt, (relay_ip, relay_port)).await.unwrap();
+
+            let mut rbuf = [0u8; 256];
+            let (rn, _) = tokio::time::timeout(Duration::from_secs(2), cli_udp.recv_from(&mut rbuf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&rbuf[10..rn], b"TG_UDP_OK");
         }
 
         let _ = h_stop_tx.send(true);

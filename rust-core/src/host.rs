@@ -7,12 +7,12 @@ use crate::net_bind::{
 use crate::policy::PolicyEngine;
 use crate::protocol::{
     read_udp_frame_over_tcp, UdpTunnelFrame, CMD_HEALTH_PING, CMD_TCP_CONNECT, CMD_UDP_OVER_TCP,
-    MAGIC, STATUS_BLOCKED, STATUS_CONNECT_ERR, STATUS_OK, UDP_FRAME_DATA, UDP_FRAME_PING,
+    MAGIC, STATUS_CONNECT_ERR, STATUS_OK, UDP_FRAME_DATA, UDP_FRAME_PING,
 };
 use crate::stats::EngineStats;
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4};
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -842,8 +842,19 @@ async fn resolve_domain_ipv4_smart(
     if let Ok(ip) = clean.parse::<Ipv4Addr>() {
         return Ok(SocketAddr::V4(SocketAddrV4::new(ip, port)));
     }
+    // Fail fast on IPv6 literals so browsers/Antigravity Happy Eyeballs switches to IPv4 immediately
+    // instead of stalling 6-10s querying A records for an IPv6 string.
+    if clean.parse::<Ipv6Addr>().is_ok() {
+        return Err(io::Error::new(
+            io::ErrorKind::AddrNotAvailable,
+            "IPv6 literal not supported on IPv4-only upstream",
+        ));
+    }
 
     let key = clean.to_ascii_lowercase();
+    if key == "localhost" {
+        return Ok(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)));
+    }
     if let Ok(guard) = ctx.dns_cache.lock() {
         if let Some((ip, ts)) = guard.get(&key) {
             if ts.elapsed() < Duration::from_secs(120) {
@@ -898,17 +909,52 @@ async fn handle_standard_proxy_client(
         .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "Proxy peek timeout"))??;
 
     if first[0] == 0x05 {
-        // SOCKS5 (RFC 1928)
+        // SOCKS5 (RFC 1928) — supports CONNECT (0x01) + UDP ASSOCIATE (0x03)
         let mut greeting = [0u8; 2];
         stream.read_exact(&mut greeting).await?;
         let nmethods = greeting[1] as usize;
         let mut methods = vec![0u8; nmethods];
         stream.read_exact(&mut methods).await?;
+        if !methods.contains(&0x00) {
+            let _ = stream.write_all(&[0x05, 0xFF]).await;
+            let _ = stream.flush().await;
+            return Ok(());
+        }
         stream.write_all(&[0x05, 0x00]).await?; // NO AUTH
+        stream.flush().await?;
 
         let mut req_hdr = [0u8; 4];
         stream.read_exact(&mut req_hdr).await?;
-        if req_hdr[1] != 0x01 {
+        let cmd = req_hdr[1];
+
+        // CMD = 0x03 (UDP ASSOCIATE) — powers Telegram Desktop voice/video calls & SOCKS5 UDP clients
+        if cmd == 0x03 {
+            match req_hdr[3] {
+                0x01 => {
+                    let mut skip = [0u8; 6];
+                    stream.read_exact(&mut skip).await?;
+                }
+                0x03 => {
+                    let mut dlen = [0u8; 1];
+                    stream.read_exact(&mut dlen).await?;
+                    let mut skip = vec![0u8; dlen[0] as usize + 2];
+                    stream.read_exact(&mut skip).await?;
+                }
+                0x04 => {
+                    let mut skip = [0u8; 18];
+                    stream.read_exact(&mut skip).await?;
+                }
+                _ => {
+                    let _ = stream
+                        .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return Ok(());
+                }
+            }
+            return handle_socks5_udp_associate(ctx, stream, shutdown_rx).await;
+        }
+
+        if cmd != 0x01 {
             let _ = stream
                 .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await;
@@ -933,8 +979,10 @@ async fn handle_standard_proxy_client(
                 let host = String::from_utf8_lossy(&domain_bytes).to_string();
                 ctx.stats.record_domain(&host);
                 if ctx.policy.is_domain_blocked(&host) {
+                    ctx.stats.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                    // RFC 1928: 0x02 = Connection not allowed by ruleset
                     let _ = stream
-                        .write_all(&[0x05, STATUS_BLOCKED, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .write_all(&[0x05, 0x02, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                         .await;
                     return Ok(());
                 }
@@ -950,7 +998,7 @@ async fn handle_standard_proxy_client(
             }
             0x04 => {
                 // Consume IPv6 address (16B) + port (2B) and reply 0x08 (Address type not supported)
-                // so Antigravity / Chrome Happy Eyeballs immediately falls back to IPv4!
+                // so Antigravity / Chrome / Edge Happy Eyeballs immediately falls back to IPv4!
                 let mut ipv6_port = [0u8; 18];
                 let _ = stream.read_exact(&mut ipv6_port).await;
                 let _ = stream
@@ -979,6 +1027,7 @@ async fn handle_standard_proxy_client(
         stream
             .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
             .await?;
+        stream.flush().await?;
         ctx.stats.tcp_active.fetch_add(1, Ordering::Relaxed);
         ctx.stats.tcp_total.fetch_add(1, Ordering::Relaxed);
         let res = relay_bidirectional_tcp(ctx.clone(), stream, remote, &mut shutdown_rx).await;
@@ -1027,13 +1076,23 @@ async fn handle_standard_proxy_client(
                 k.trim().eq_ignore_ascii_case("host").then(|| v.trim())
             });
 
-        // 1. Serve PAC Auto-Config if requested directly (/pac or /wpad.dat)
+        // 1. Serve DNS-free PAC Auto-Config if requested directly (/pac or /wpad.dat).
+        //    CRITICAL: Never use `isInNet(host, ...)` in PAC — Microsoft Edge / WinHTTP runs a
+        //    blocking local DNS lookup for `isInNet`, which stalls/fails on Wi-Fi Direct where
+        //    Windows has no upstream DNS! Pure string checks (`shExpMatch`) require zero DNS.
         if method.eq_ignore_ascii_case("GET")
             && (target == "/pac" || target == "/wpad.dat" || target.starts_with("/pac?"))
         {
-            let proxy_host = host_header.unwrap_or("192.168.49.1:8282");
+            let proxy_host = host_header
+                .map(|h| h.trim())
+                .filter(|h| !h.is_empty())
+                .unwrap_or("192.168.49.1:8282");
             let pac_body = format!(
-                "function FindProxyForURL(url, host) {{\n  if (isPlainHostName(host) || shExpMatch(host, \"*.local\") || isInNet(host, \"127.0.0.0\", \"255.0.0.0\") || isInNet(host, \"192.168.0.0\", \"255.255.0.0\") || isInNet(host, \"10.0.0.0\", \"255.0.0.0\")) return \"DIRECT\";\n  return \"PROXY {}; DIRECT\";\n}}\n",
+                r#"function FindProxyForURL(url, host) {{
+  if (isPlainHostName(host) || host == "localhost" || shExpMatch(host, "*.local") || shExpMatch(host, "127.*") || shExpMatch(host, "192.168.*") || shExpMatch(host, "10.*") || shExpMatch(host, "172.16.*") || shExpMatch(host, "172.17.*") || shExpMatch(host, "172.18.*") || shExpMatch(host, "172.19.*") || shExpMatch(host, "172.2?.*") || shExpMatch(host, "172.30.*") || shExpMatch(host, "172.31.*")) return "DIRECT";
+  return "PROXY {}";
+}}
+"#,
                 proxy_host
             );
             let resp = format!(
@@ -1046,7 +1105,7 @@ async fn handle_standard_proxy_client(
             return Ok(());
         }
 
-        // 2. HTTPS Tunneling via HTTP CONNECT
+        // 2. HTTPS / WebSocket / HTTP2 / gRPC Tunneling via HTTP CONNECT
         if method.eq_ignore_ascii_case("CONNECT") {
             let Some((host, port)) = split_host_port(target, 443) else {
                 let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
@@ -1075,8 +1134,10 @@ async fn handle_standard_proxy_client(
             stream
                 .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 .await?;
+            stream.flush().await?;
             if !leftover_body.is_empty() {
                 remote.write_all(leftover_body).await?;
+                remote.flush().await?;
             }
             ctx.stats.tcp_active.fetch_add(1, Ordering::Relaxed);
             ctx.stats.tcp_total.fetch_add(1, Ordering::Relaxed);
@@ -1085,7 +1146,7 @@ async fn handle_standard_proxy_client(
             return res;
         }
 
-        // 3. Plain HTTP Forward Proxy (fixes Windows NCSI, OCSP cert checks, and plain HTTP downloads)
+        // 3. Plain HTTP Forward Proxy (Windows NCSI, OCSP cert checks, WebSocket upgrades, plain HTTP)
         let Some((host, port, origin_path)) = parse_plain_http_target(target, host_header) else {
             let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
             return Ok(());
@@ -1112,6 +1173,12 @@ async fn handle_standard_proxy_client(
             }
         };
 
+        let is_upgrade = header_lines.iter().any(|l| {
+            l.split_once(':')
+                .map(|(k, _)| k.trim().eq_ignore_ascii_case("upgrade"))
+                .unwrap_or(false)
+        });
+
         let mut rebuilt = String::with_capacity(header_str.len() + 64);
         rebuilt.push_str(&format!("{} {} {}\r\n", method, origin_path, version));
         let mut has_host = false;
@@ -1120,7 +1187,7 @@ async fn handle_standard_proxy_client(
                 let k_trim = k.trim();
                 if k_trim.eq_ignore_ascii_case("proxy-connection")
                     || k_trim.eq_ignore_ascii_case("proxy-authorization")
-                    || k_trim.eq_ignore_ascii_case("connection")
+                    || (!is_upgrade && k_trim.eq_ignore_ascii_case("connection"))
                 {
                     continue;
                 }
@@ -1138,12 +1205,16 @@ async fn handle_standard_proxy_client(
                 rebuilt.push_str(&format!("Host: {}:{}\r\n", host, port));
             }
         }
-        rebuilt.push_str("Connection: close\r\n\r\n");
+        if !is_upgrade {
+            rebuilt.push_str("Connection: close\r\n");
+        }
+        rebuilt.push_str("\r\n");
 
         remote.write_all(rebuilt.as_bytes()).await?;
         if !leftover_body.is_empty() {
             remote.write_all(leftover_body).await?;
         }
+        remote.flush().await?;
 
         ctx.stats.tcp_active.fetch_add(1, Ordering::Relaxed);
         ctx.stats.tcp_total.fetch_add(1, Ordering::Relaxed);
@@ -1151,6 +1222,110 @@ async fn handle_standard_proxy_client(
         ctx.stats.tcp_active.fetch_sub(1, Ordering::Relaxed);
         res
     }
+}
+
+/// RFC 1928 SOCKS5 `UDP ASSOCIATE` relay for Telegram Desktop VoIP and SOCKS5-UDP clients.
+async fn handle_socks5_udp_associate(
+    ctx: Arc<SharedHostCtx>,
+    mut tcp_ctrl: TcpStream,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> io::Result<()> {
+    let lan_ip = match tcp_ctrl.local_addr()?.ip() {
+        IpAddr::V4(v4) => v4,
+        IpAddr::V6(_) => Ipv4Addr::new(192, 168, 49, 1),
+    };
+    let lan_udp = UdpSocket::bind(SocketAddr::from(([0, 0, 0, 0], 0))).await?;
+    let lan_port = lan_udp.local_addr()?.port();
+
+    let upstream_udp = bind_protected_udp(
+        SocketAddr::from(([0, 0, 0, 0], 0)),
+        ctx.live_net.handle(),
+        None,
+    )?;
+
+    let mut reply = [0u8; 10];
+    reply[0] = 0x05;
+    reply[1] = 0x00;
+    reply[2] = 0x00;
+    reply[3] = 0x01;
+    reply[4..8].copy_from_slice(&lan_ip.octets());
+    reply[8..10].copy_from_slice(&lan_port.to_be_bytes());
+    tcp_ctrl.write_all(&reply).await?;
+    tcp_ctrl.flush().await?;
+
+    let mut lan_buf = vec![0u8; 65536];
+    let mut up_buf = vec![0u8; 65536];
+    let mut ctrl_buf = [0u8; 64];
+    let mut client_udp_addr: Option<SocketAddr> = None;
+
+    loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => {
+                if *shutdown_rx.borrow() {
+                    break;
+                }
+            }
+            // RFC 1928: UDP association terminates when the TCP control connection closes
+            ctrl_res = tcp_ctrl.read(&mut ctrl_buf) => {
+                match ctrl_res {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            lan_res = lan_udp.recv_from(&mut lan_buf) => {
+                let Ok((n, src)) = lan_res else { break; };
+                if n < 10 || lan_buf[0] != 0 || lan_buf[1] != 0 || lan_buf[2] != 0 {
+                    continue; // Drop malformed or fragmented (FRAG != 0) packets
+                }
+                client_udp_addr = Some(src);
+                let atyp = lan_buf[3];
+                let (dst_opt, payload_off) = match atyp {
+                    0x01 => {
+                        let ip = Ipv4Addr::new(lan_buf[4], lan_buf[5], lan_buf[6], lan_buf[7]);
+                        let port = u16::from_be_bytes([lan_buf[8], lan_buf[9]]);
+                        (Some(SocketAddr::V4(SocketAddrV4::new(ip, port))), 10)
+                    }
+                    0x03 => {
+                        let dlen = lan_buf[4] as usize;
+                        if n < 5 + dlen + 2 {
+                            continue;
+                        }
+                        let host = String::from_utf8_lossy(&lan_buf[5..5 + dlen]).to_string();
+                        let port = u16::from_be_bytes([lan_buf[5 + dlen], lan_buf[6 + dlen]]);
+                        ctx.stats.record_domain(&host);
+                        if ctx.policy.is_domain_blocked(&host) {
+                            ctx.stats.blocked_requests.fetch_add(1, Ordering::Relaxed);
+                            continue;
+                        }
+                        let resolved = resolve_domain_ipv4_smart(&ctx, &host, port).await.ok();
+                        (resolved, 7 + dlen)
+                    }
+                    _ => (None, n),
+                };
+                if let Some(dst) = dst_opt {
+                    let payload = &lan_buf[payload_off..n];
+                    ctx.stats.udp_packets_tx.fetch_add(1, Ordering::Relaxed);
+                    ctx.stats.bytes_up.fetch_add(payload.len() as u64, Ordering::Relaxed);
+                    let _ = upstream_udp.send_to(payload, dst).await;
+                }
+            }
+            up_res = upstream_udp.recv_from(&mut up_buf) => {
+                let Ok((n, remote_addr)) = up_res else { break; };
+                let Some(cli_addr) = client_udp_addr else { continue; };
+                let SocketAddr::V4(v4) = remote_addr else { continue; };
+                ctx.stats.udp_packets_rx.fetch_add(1, Ordering::Relaxed);
+                ctx.stats.bytes_down.fetch_add(n as u64, Ordering::Relaxed);
+
+                let mut pkt = Vec::with_capacity(10 + n);
+                pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+                pkt.extend_from_slice(&v4.ip().octets());
+                pkt.extend_from_slice(&v4.port().to_be_bytes());
+                pkt.extend_from_slice(&up_buf[..n]);
+                let _ = lan_udp.send_to(&pkt, cli_addr).await;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn find_crlfcrlf(buf: &[u8]) -> Option<usize> {

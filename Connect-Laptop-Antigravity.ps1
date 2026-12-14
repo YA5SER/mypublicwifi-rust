@@ -1,9 +1,11 @@
 <#
 .SYNOPSIS
-    Connect or disconnect Windows Laptop (Browsers, Antigravity IDE, Terminal) to MyPublicWiFi Rust Host.
+    Connect or disconnect Windows Laptop (Chrome, Edge, Antigravity IDE, Telegram, Terminal)
+    to MyPublicWiFi Rust Host (:8282 Dual HTTP + SOCKS5 Proxy).
 
 .EXAMPLE
-    .\Connect-Laptop-Antigravity.ps1 -Mode Enable -HostIp 192.168.49.1 -Port 8282
+    .\Connect-Laptop-Antigravity.ps1 -Mode Enable
+    .\Connect-Laptop-Antigravity.ps1 -Mode Enable -OpenTelegramProxy
     .\Connect-Laptop-Antigravity.ps1 -Mode Disable
 #>
 param(
@@ -12,7 +14,9 @@ param(
 
     [string]$HostIp = "192.168.49.1",
 
-    [int]$Port = 8282
+    [int]$Port = 8282,
+
+    [switch]$OpenTelegramProxy
 )
 
 $ErrorActionPreference = "Stop"
@@ -40,46 +44,80 @@ public static class WinInetHelper {
 }
 "@ -ErrorAction SilentlyContinue
 
+function Test-IsAdmin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    $p = New-Object Security.Principal.WindowsPrincipal($id)
+    return $p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
 if ($Mode -eq "Enable") {
-    $proxyUri = "http://${HostIp}:${Port}"
-    $pacUrl = "http://${HostIp}:${Port}/pac"
+    $proxyHostPort = "${HostIp}:${Port}"
+    $proxyUri = "http://${proxyHostPort}"
+    $bypassWin = "localhost;127.*;10.*;192.168.*;<local>"
+    $noProxyEnv = "localhost,127.0.0.1,::1,10.0.0.0/8,192.168.0.0/16"
 
-    # 1. Windows WinINET (Browsers, System Services, NCSI)
-    Set-ItemProperty -Path $inetKey -Name "ProxyServer" -Value "${HostIp}:${Port}"
+    # 1. Windows WinINET (Chrome, Edge, WhatsApp, System Services, NCSI)
+    #    IMPORTANT: Clear AutoConfigURL and AutoDetect so Microsoft Edge uses the direct
+    #    manual proxy immediately without stalling on WPAD/PAC DNS lookups!
+    Set-ItemProperty -Path $inetKey -Name "ProxyServer" -Value $proxyHostPort
     Set-ItemProperty -Path $inetKey -Name "ProxyEnable" -Value 1
-    Set-ItemProperty -Path $inetKey -Name "ProxyOverride" -Value "localhost;127.*;10.*;192.168.*;<local>"
-    Set-ItemProperty -Path $inetKey -Name "AutoConfigURL" -Value $pacUrl
+    Set-ItemProperty -Path $inetKey -Name "ProxyOverride" -Value $bypassWin
+    Set-ItemProperty -Path $inetKey -Name "AutoDetect" -Value 0 -ErrorAction SilentlyContinue
+    Remove-ItemProperty -Path $inetKey -Name "AutoConfigURL" -ErrorAction SilentlyContinue
 
-    # 2. Environment Variables (Antigravity IDE, Electron/Node/Go backends, CLI tools)
-    [Environment]::SetEnvironmentVariable("HTTP_PROXY", $proxyUri, "User")
-    [Environment]::SetEnvironmentVariable("HTTPS_PROXY", $proxyUri, "User")
-    [Environment]::SetEnvironmentVariable("ALL_PROXY", "socks5h://${HostIp}:${Port}", "User")
-    [Environment]::SetEnvironmentVariable("NO_PROXY", "localhost,127.0.0.1,10.0.0.0/8,192.168.0.0/16", "User")
+    # 2. Windows WinHTTP (helps Edge subsystems, Windows Update/Store, native HTTP services)
+    if (Test-IsAdmin) {
+        netsh winhttp set proxy proxy-server="$proxyHostPort" bypass-list="$bypassWin" | Out-Null
+        Write-Host "WinHTTP System Proxy configured -> $proxyHostPort" -ForegroundColor Green
+    } else {
+        Write-Host "Tip: Run PowerShell as Administrator once if Windows services also need WinHTTP proxy." -ForegroundColor DarkGray
+    }
 
-    $env:HTTP_PROXY = $proxyUri
-    $env:HTTPS_PROXY = $proxyUri
-    $env:ALL_PROXY = "socks5h://${HostIp}:${Port}"
-    $env:NO_PROXY = "localhost,127.0.0.1,10.0.0.0/8,192.168.0.0/16"
+    # 3. Environment Variables (Antigravity IDE, Electron/Node 22+/Go/Python/Git/CLI)
+    #    IMPORTANT: Do NOT set ALL_PROXY=socks5h://... because Go/Node/gRPC clients in
+    #    Antigravity fail on the curl-only 'socks5h' scheme. Use clean http:// instead.
+    $envVars = @{
+        "HTTP_PROXY"         = $proxyUri
+        "HTTPS_PROXY"        = $proxyUri
+        "http_proxy"         = $proxyUri
+        "https_proxy"        = $proxyUri
+        "NO_PROXY"           = $noProxyEnv
+        "no_proxy"           = $noProxyEnv
+        "NODE_USE_ENV_PROXY" = "1"
+    }
+    foreach ($kv in $envVars.GetEnumerator()) {
+        [Environment]::SetEnvironmentVariable($kv.Key, $kv.Value, "User")
+        Set-Item -Path "Env:$($kv.Key)" -Value $kv.Value
+    }
+    # Clean any stale ALL_PROXY left from older versions
+    [Environment]::SetEnvironmentVariable("ALL_PROXY", $null, "User")
+    Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue
 
     [WinInetHelper]::NotifyChanged()
 
-    Write-Host "Enabled MyPublicWiFi Laptop & Antigravity Proxy -> $proxyUri" -ForegroundColor Green
-    Write-Host "PAC URL: $pacUrl" -ForegroundColor Cyan
-    Write-Host "Note: Restart Antigravity once after running this so it loads the new environment variables." -ForegroundColor Yellow
+    Write-Host ""
+    Write-Host "Enabled MyPublicWiFi Laptop Proxy -> $proxyUri" -ForegroundColor Green
+    Write-Host "  - Edge tip: If Edge still fails, disable 'Use secure DNS' in edge://settings/privacy" -ForegroundColor Cyan
+    Write-Host "              and disable QUIC in edge://flags/#enable-quic" -ForegroundColor Cyan
+    Write-Host "  - Antigravity: Fully close and reopen Antigravity so it picks up the new env vars." -ForegroundColor Yellow
+    Write-Host "  - Telegram: Open tg://socks?server=${HostIp}&port=${Port} (or re-run with -OpenTelegramProxy)" -ForegroundColor Cyan
+
+    if ($OpenTelegramProxy) {
+        Start-Process "tg://socks?server=${HostIp}&port=${Port}"
+    }
 } else {
     Set-ItemProperty -Path $inetKey -Name "ProxyEnable" -Value 0
     Remove-ItemProperty -Path $inetKey -Name "AutoConfigURL" -ErrorAction SilentlyContinue
 
-    [Environment]::SetEnvironmentVariable("HTTP_PROXY", $null, "User")
-    [Environment]::SetEnvironmentVariable("HTTPS_PROXY", $null, "User")
-    [Environment]::SetEnvironmentVariable("ALL_PROXY", $null, "User")
-    [Environment]::SetEnvironmentVariable("NO_PROXY", $null, "User")
+    if (Test-IsAdmin) {
+        netsh winhttp reset proxy | Out-Null
+    }
 
-    Remove-Item Env:HTTP_PROXY -ErrorAction SilentlyContinue
-    Remove-Item Env:HTTPS_PROXY -ErrorAction SilentlyContinue
-    Remove-Item Env:ALL_PROXY -ErrorAction SilentlyContinue
-    Remove-Item Env:NO_PROXY -ErrorAction SilentlyContinue
+    foreach ($name in @("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY")) {
+        [Environment]::SetEnvironmentVariable($name, $null, "User")
+        Remove-Item "Env:$name" -ErrorAction SilentlyContinue
+    }
 
     [WinInetHelper]::NotifyChanged()
-    Write-Host "Disabled MyPublicWiFi Laptop & Antigravity Proxy." -ForegroundColor Yellow
+    Write-Host "Disabled MyPublicWiFi Laptop Proxy & restored normal settings." -ForegroundColor Yellow
 }

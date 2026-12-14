@@ -547,20 +547,32 @@ private fun HostModeCard(
                 )
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = if (useWifiDirect) "بث تلقائي (Wi-Fi Direct)" else "استخدام نقطة اتصال النظام",
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Switch(
+                        checked = useWifiDirect,
+                        onCheckedChange = onToggleWifiDirect,
+                        enabled = !isLocked && !appState.hostPaused
+                    )
+                }
                 Text(
-                    text = if (useWifiDirect) "بث تلقائي (Wi-Fi Direct)" else "استخدام نقطة اتصال النظام",
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium
-                )
-                Switch(
-                    checked = useWifiDirect,
-                    onCheckedChange = onToggleWifiDirect,
-                    enabled = !isLocked && !appState.hostPaused
+                    text = if (useWifiDirect) {
+                        "موصى به لشبكات الكروت والشوارع: يبث شبكة مستقلة من التطبيق ويتجاوز قيود نقطة النظام."
+                    } else {
+                        "يعتمد على نقطة اتصال الجوال العادية (للشبكات التي لا تمنع المشاركة)."
+                    },
+                    fontSize = 11.sp,
+                    color = Color(0xFF94A3B8),
+                    lineHeight = 16.sp
                 )
             }
 
@@ -685,17 +697,19 @@ private fun HostModeCard(
 
                             CopyRow("اسم الشبكة", wd.ssid, Color.White, onCopyText)
                             CopyRow("كلمة المرور", wd.passphrase, Color(0xFF34D399), onCopyText)
-                            CopyRow("لابتوب (بروكسي)", "${wd.ownerIp}:8282", Color(0xFF38BDF8), onCopyText)
+                            CopyRow("لابتوب (HTTP / SOCKS5)", "${wd.ownerIp}:8282", Color(0xFF38BDF8), onCopyText)
+                            LaptopGuideSection(hostIp = wd.ownerIp, onCopyText = onCopyText)
                         }
                     }
                 }
             } else if (!useWifiDirect && stats.hostRunning) {
                 CopyRow(
-                    "لابتوب (بروكسي)",
+                    "لابتوب (HTTP / SOCKS5)",
                     "${appState.hotspotLanIp}:8282",
                     Color(0xFFFBBF24),
                     onCopyText
                 )
+                LaptopGuideSection(hostIp = appState.hotspotLanIp, onCopyText = onCopyText)
             }
         }
     }
@@ -724,6 +738,75 @@ private fun CopyRow(
 }
 
 @Composable
+private fun LaptopGuideSection(
+    hostIp: String,
+    onCopyText: (String, String) -> Unit
+) {
+    var expanded by remember { mutableStateOf(false) }
+    val ip = hostIp.ifBlank { "192.168.49.1" }
+    val tgLink = "tg://socks?server=$ip&port=8282"
+    val psCmd = "\$env:HTTP_PROXY=\"http://$ip:8282\"; \$env:HTTPS_PROXY=\"http://$ip:8282\"; \$env:NO_PROXY=\"localhost,127.0.0.1,::1\""
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF162033))
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { expanded = !expanded },
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "دليل تشغيل Edge وTelegram وAntigravity",
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Text(
+                text = if (expanded) "إخفاء ▴" else "عرض ▾",
+                fontSize = 11.sp,
+                color = Color(0xFF94A3B8)
+            )
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Text(
+                    text = "• ويندوز وEdge: فعّل البروكسي اليدوي $ip:8282 وأطفئ «اكتشاف الإعدادات تلقائياً». وإذا لم يفتح Edge، أطفئ Secure DNS من إعدادات الخصوصية في Edge.",
+                    fontSize = 11.sp,
+                    color = Color(0xFFCBD5E1),
+                    lineHeight = 16.sp
+                )
+                Text(
+                    text = "• تليجرام (Telegram): يدعم التطبيق SOCKS5 (مع المكالمات UDP) على نفس المنفذ 8282. انسخ الرابط أدناه وافتحه على اللابتوب للتفعيل بضغطة زر.",
+                    fontSize = 11.sp,
+                    color = Color(0xFFCBD5E1),
+                    lineHeight = 16.sp
+                )
+                Text(
+                    text = "• Antigravity: شغّل سكربت Connect-Laptop-Antigravity.ps1 أو انسخ أمر PowerShell أدناه ثم أعد فتح البرنامج.",
+                    fontSize = 11.sp,
+                    color = Color(0xFFCBD5E1),
+                    lineHeight = 16.sp
+                )
+                CopyRow("رابط تفعيل تليجرام (اضغط للنسخ)", "tg://socks ($ip:8282)", Color(0xFF34D399)) { label, _ ->
+                    onCopyText(label, tgLink)
+                }
+                CopyRow("أمر PowerShell لـAntigravity", "نسخ الأمر", Color(0xFFFBBF24)) { label, _ ->
+                    onCopyText(label, psCmd)
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun ClientModeCard(
     appState: AppState,
     hostIpInput: String,
@@ -746,6 +829,12 @@ private fun ClientModeCard(
             modifier = Modifier.padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
+            Text(
+                text = "يُستخدم على هاتف أندرويد آخر متصل بشبكة المضيف لتمرير الإنترنت بالكامل (التصفح والمكالمات والألعاب) عبر نفق VPN بدون إعداد بروكسي.",
+                fontSize = 11.sp,
+                color = Color(0xFF94A3B8),
+                lineHeight = 16.sp
+            )
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
